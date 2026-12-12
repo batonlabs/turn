@@ -9,6 +9,14 @@ Work in progress. Nothing here is ready to use yet.
 | Crate | What it does |
 |---|---|
 | [`crates/stun`](crates/stun) | STUN messages (RFC 8489): parsing and encoding, no I/O |
+| [`crates/server`](crates/server) | The server binary, `turn-server`. Answers STUN Binding requests for now |
+
+## Running
+
+```sh
+cargo run --release -p batonlabs-turn-server            # listens on 0.0.0.0:3478
+cargo run --release -p batonlabs-turn-server -- 127.0.0.1:3478
+```
 
 ## License
 

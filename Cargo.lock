@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "batonlabs-stun"
 version = "0.0.0"
+
+[[package]]
+name = "batonlabs-turn-server"
+version = "0.0.0"
+dependencies = [
+ "batonlabs-stun",
+]

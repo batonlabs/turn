@@ -35,6 +35,9 @@ impl AttributeType {
     /// saw it. See [`decode_xor_address`](crate::decode_xor_address).
     pub const XOR_MAPPED_ADDRESS: Self = Self(0x0020);
 
+    /// SOFTWARE (`0x8022`): UTF-8 name and version of the sending agent.
+    pub const SOFTWARE: Self = Self(0x8022);
+
     /// FINGERPRINT (`0x8028`): CRC-32 checksum, always the last attribute.
     /// See [`verify_fingerprint`](crate::verify_fingerprint).
     pub const FINGERPRINT: Self = Self(0x8028);

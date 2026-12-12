@@ -1,0 +1,19 @@
+[package]
+name = "batonlabs-turn-server"
+version = "0.0.0"
+description = "TURN server (STUN Binding only, for now)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "turn-server"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+stun = { package = "batonlabs-stun", path = "../stun" }
