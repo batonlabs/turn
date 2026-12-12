@@ -18,6 +18,8 @@
 
 use core::fmt;
 
+use crate::MessageType;
+
 /// Size of the STUN header in bytes.
 pub const HEADER_LEN: usize = 20;
 
@@ -78,10 +80,10 @@ impl<'a> Header<'a> {
         Ok(Self { bytes })
     }
 
-    /// The 14-bit message type: method and class bits, still interleaved.
+    /// The message type: which method, and which class.
     #[must_use]
-    pub fn raw_message_type(&self) -> u16 {
-        u16::from_be_bytes([self.bytes[0], self.bytes[1]])
+    pub fn message_type(&self) -> MessageType {
+        MessageType::from_bits(u16::from_be_bytes([self.bytes[0], self.bytes[1]]))
     }
 
     /// Length of the message body in bytes, excluding this 20-byte header.
@@ -142,6 +144,7 @@ impl std::error::Error for HeaderError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Class, Method};
 
     /// A Binding request header with an empty body.
     const BINDING_REQUEST: [u8; HEADER_LEN] = [
@@ -155,7 +158,10 @@ mod tests {
     #[test]
     fn parses_a_valid_header() {
         let header = Header::parse(&BINDING_REQUEST).unwrap();
-        assert_eq!(header.raw_message_type(), 0x0001);
+        assert_eq!(
+            header.message_type(),
+            MessageType::new(Method::BINDING, Class::Request)
+        );
         assert_eq!(header.message_length(), 0);
         assert_eq!(
             header.transaction_id(),
