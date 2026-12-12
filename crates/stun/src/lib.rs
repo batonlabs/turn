@@ -8,8 +8,10 @@ mod address;
 mod attribute;
 mod header;
 mod message_type;
+mod writer;
 
 pub use address::{AddressError, decode_xor_address, xor_address};
 pub use attribute::{AttributeError, AttributeType, Attributes, RawAttribute};
 pub use header::{HEADER_LEN, Header, HeaderError, MAGIC_COOKIE, TRANSACTION_ID_LEN};
 pub use message_type::{Class, MessageType, Method};
+pub use writer::{EncodeError, MessageWriter};
