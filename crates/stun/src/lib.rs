@@ -13,6 +13,7 @@ mod header;
 mod integrity;
 mod message;
 mod message_type;
+mod nonce;
 mod writer;
 
 pub use address::{AddressError, decode_xor_address, xor_address};
@@ -24,4 +25,5 @@ pub use header::{HEADER_LEN, Header, HeaderError, MAGIC_COOKIE, TRANSACTION_ID_L
 pub use integrity::IntegrityError;
 pub use message::{Message, MessageError};
 pub use message_type::{Class, MessageType, Method};
+pub use nonce::{NONCE_LEN, Nonce, Nonces};
 pub use writer::{EncodeError, MessageWriter};
