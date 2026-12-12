@@ -3,3 +3,7 @@
 //! This crate does no I/O: it reads and writes STUN messages in byte
 //! buffers that the caller owns. Parsing borrows from the input buffer
 //! and never allocates.
+
+mod header;
+
+pub use header::{HEADER_LEN, Header, HeaderError, MAGIC_COOKIE, TRANSACTION_ID_LEN};
