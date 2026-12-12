@@ -1,0 +1,5 @@
+//! STUN message parsing and encoding (RFC 8489).
+//!
+//! This crate does no I/O: it reads and writes STUN messages in byte
+//! buffers that the caller owns. Parsing borrows from the input buffer
+//! and never allocates.

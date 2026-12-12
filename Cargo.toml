@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/stun"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/batonlabs/turn"
+rust-version = "1.94"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
