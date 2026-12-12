@@ -35,6 +35,10 @@ impl AttributeType {
     /// saw it. See [`decode_xor_address`](crate::decode_xor_address).
     pub const XOR_MAPPED_ADDRESS: Self = Self(0x0020);
 
+    /// FINGERPRINT (`0x8028`): CRC-32 checksum, always the last attribute.
+    /// See [`verify_fingerprint`](crate::verify_fingerprint).
+    pub const FINGERPRINT: Self = Self(0x8028);
+
     /// Whether a receiver must understand this attribute.
     ///
     /// Types `0x0000..=0x7FFF` are comprehension-required: a request that

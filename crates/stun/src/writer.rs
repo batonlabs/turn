@@ -9,7 +9,8 @@ use core::fmt;
 use core::net::{IpAddr, SocketAddr};
 
 use crate::{
-    AttributeType, HEADER_LEN, MAGIC_COOKIE, MessageType, TRANSACTION_ID_LEN, xor_address,
+    AttributeType, HEADER_LEN, MAGIC_COOKIE, MessageType, TRANSACTION_ID_LEN, fingerprint,
+    xor_address,
 };
 
 /// Size of an attribute's type and length fields.
@@ -36,6 +37,8 @@ pub struct MessageWriter<'a> {
     /// Bytes written so far, header included.
     len: usize,
     transaction_id: [u8; TRANSACTION_ID_LEN],
+    /// Set once FINGERPRINT is added; it must be the last attribute.
+    has_fingerprint: bool,
 }
 
 impl<'a> MessageWriter<'a> {
@@ -67,6 +70,7 @@ impl<'a> MessageWriter<'a> {
             buf,
             len: HEADER_LEN,
             transaction_id: *transaction_id,
+            has_fingerprint: false,
         })
     }
 
@@ -119,6 +123,24 @@ impl<'a> MessageWriter<'a> {
         Ok(())
     }
 
+    /// Appends FINGERPRINT. It must be the last attribute: any later
+    /// add returns [`EncodeError::AttributeAfterFingerprint`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EncodeError`] if the buffer has no room, or if
+    /// FINGERPRINT was already added. On error nothing is written.
+    pub fn add_fingerprint(&mut self) -> Result<(), EncodeError> {
+        let start = self.len;
+        // `reserve` updates the header length first, so the CRC below
+        // covers a header that already counts the FINGERPRINT attribute.
+        self.reserve(AttributeType::FINGERPRINT, 4)?;
+        let value = fingerprint(&self.buf[..start]);
+        self.buf[start + ATTRIBUTE_HEADER_LEN..self.len].copy_from_slice(&value.to_be_bytes());
+        self.has_fingerprint = true;
+        Ok(())
+    }
+
     /// The finished message: the header and every attribute added.
     #[must_use]
     pub fn finish(self) -> &'a [u8] {
@@ -134,6 +156,9 @@ impl<'a> MessageWriter<'a> {
         let end = start + ATTRIBUTE_HEADER_LEN + padded;
 
         // Check everything before writing anything.
+        if self.has_fingerprint {
+            return Err(EncodeError::AttributeAfterFingerprint);
+        }
         let body_len = u16::try_from(end - HEADER_LEN).map_err(|_| EncodeError::MessageTooLong)?;
         let available = self.buf.len();
         let Some(attr) = self.buf.get_mut(start..end) else {
@@ -171,6 +196,8 @@ pub enum EncodeError {
     },
     /// The body would be longer than the header's 16-bit length allows.
     MessageTooLong,
+    /// FINGERPRINT has been added, and nothing may follow it.
+    AttributeAfterFingerprint,
 }
 
 impl fmt::Display for EncodeError {
@@ -183,6 +210,9 @@ impl fmt::Display for EncodeError {
                 write!(f, "attribute value is {len} bytes, the limit is 65535")
             }
             Self::MessageTooLong => f.write_str("message body would exceed 65535 bytes"),
+            Self::AttributeAfterFingerprint => {
+                f.write_str("FINGERPRINT must be the last attribute")
+            }
         }
     }
 }
@@ -270,6 +300,22 @@ mod tests {
             .map(|attr| decode_xor_address(attr.unwrap().value(), header.transaction_id()).unwrap())
             .collect();
         assert_eq!(decoded, addresses);
+    }
+
+    #[test]
+    fn nothing_may_follow_fingerprint() {
+        let mut buf = [0u8; 64];
+        let mut writer = MessageWriter::new(&mut buf, BINDING_SUCCESS, &TRANSACTION_ID).unwrap();
+        writer.add_fingerprint().unwrap();
+        assert_eq!(
+            writer.add_attribute(AttributeType(0x8022), b"late"),
+            Err(EncodeError::AttributeAfterFingerprint)
+        );
+        assert_eq!(
+            writer.add_fingerprint(),
+            Err(EncodeError::AttributeAfterFingerprint)
+        );
+        assert_eq!(writer.finish().len(), 20 + 8);
     }
 
     #[test]
