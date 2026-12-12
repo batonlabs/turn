@@ -9,8 +9,11 @@ use core::fmt;
 use core::net::{IpAddr, SocketAddr};
 
 use crate::{
-    AttributeType, HEADER_LEN, MAGIC_COOKIE, MessageType, TRANSACTION_ID_LEN, fingerprint,
-    integrity::message_integrity, xor_address,
+    AttributeType, ErrorCode, HEADER_LEN, MAGIC_COOKIE, MessageType, TRANSACTION_ID_LEN,
+    error_code::{ERROR_CODE_HEADER_LEN, MAX_REASON_LEN},
+    fingerprint,
+    integrity::message_integrity,
+    xor_address,
 };
 
 /// Size of an attribute's type and length fields.
@@ -123,6 +126,27 @@ impl<'a> MessageWriter<'a> {
             IpAddr::V4(ip) => slot[4..8].copy_from_slice(&ip.octets()),
             IpAddr::V6(ip) => slot[4..20].copy_from_slice(&ip.octets()),
         }
+        Ok(())
+    }
+
+    /// Appends ERROR-CODE with a code and a reason phrase, such as
+    /// 401 "Unauthorized".
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EncodeError`] if the reason is longer than 763 bytes
+    /// or the buffer has no room. On error nothing is written.
+    pub fn add_error_code(&mut self, code: ErrorCode, reason: &str) -> Result<(), EncodeError> {
+        if reason.len() > MAX_REASON_LEN {
+            return Err(EncodeError::ValueTooLong {
+                len: ERROR_CODE_HEADER_LEN + reason.len(),
+            });
+        }
+        // At most 4 + 763 bytes, which fits in a u16.
+        let length = u16::try_from(ERROR_CODE_HEADER_LEN + reason.len()).unwrap_or(u16::MAX);
+        let slot = self.reserve(AttributeType::ERROR_CODE, length)?;
+        slot[..ERROR_CODE_HEADER_LEN].copy_from_slice(&code.to_bytes());
+        slot[ERROR_CODE_HEADER_LEN..].copy_from_slice(reason.as_bytes());
         Ok(())
     }
 
@@ -330,6 +354,46 @@ mod tests {
             .map(|attr| decode_xor_address(attr.unwrap().value(), header.transaction_id()).unwrap())
             .collect();
         assert_eq!(decoded, addresses);
+    }
+
+    #[test]
+    fn writes_an_error_code() {
+        let mut buf = [0u8; 64];
+        let error = MessageType::new(Method::BINDING, Class::ErrorResponse);
+        let mut writer = MessageWriter::new(&mut buf, error, &TRANSACTION_ID).unwrap();
+        writer
+            .add_error_code(ErrorCode::UNAUTHORIZED, "Unauthorized")
+            .unwrap();
+        let message = writer.finish();
+        assert_eq!(&message[20..24], &[0x00, 0x09, 0x00, 0x10]); // type, length 4 + 12
+        assert_eq!(&message[24..28], &[0x00, 0x00, 0x04, 0x01]); // class 4, number 1
+        assert_eq!(&message[28..40], b"Unauthorized");
+
+        let parsed = crate::Message::parse(message).unwrap();
+        let attr = parsed.attribute(AttributeType::ERROR_CODE).unwrap();
+        assert_eq!(
+            crate::decode_error_code(attr.value()).unwrap(),
+            crate::ErrorCodeAttribute {
+                code: ErrorCode::UNAUTHORIZED,
+                reason: "Unauthorized"
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_a_reason_over_763_bytes() {
+        let mut buf = [0u8; 1024];
+        let mut writer = MessageWriter::new(&mut buf, BINDING_SUCCESS, &TRANSACTION_ID).unwrap();
+        let reason = "x".repeat(764);
+        assert_eq!(
+            writer.add_error_code(ErrorCode::BAD_REQUEST, &reason),
+            Err(EncodeError::ValueTooLong { len: 768 })
+        );
+        assert!(
+            writer
+                .add_error_code(ErrorCode::BAD_REQUEST, &reason[..763])
+                .is_ok()
+        );
     }
 
     #[test]

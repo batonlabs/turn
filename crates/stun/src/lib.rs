@@ -7,6 +7,7 @@
 mod address;
 mod attribute;
 mod credentials;
+mod error_code;
 mod fingerprint;
 mod header;
 mod integrity;
@@ -17,6 +18,7 @@ mod writer;
 pub use address::{AddressError, decode_xor_address, xor_address};
 pub use attribute::{AttributeError, AttributeType, Attributes, RawAttribute};
 pub use credentials::{LONG_TERM_KEY_LEN, long_term_key};
+pub use error_code::{ErrorCode, ErrorCodeAttribute, ErrorCodeError, decode_error_code};
 pub use fingerprint::{FingerprintError, crc32, fingerprint, verify_fingerprint};
 pub use header::{HEADER_LEN, Header, HeaderError, MAGIC_COOKIE, TRANSACTION_ID_LEN};
 pub use integrity::IntegrityError;

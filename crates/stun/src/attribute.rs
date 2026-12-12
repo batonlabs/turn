@@ -31,6 +31,21 @@ const ATTRIBUTE_HEADER_LEN: usize = 4;
 pub struct AttributeType(pub u16);
 
 impl AttributeType {
+    /// USERNAME (`0x0006`): who is sending the request (UTF-8).
+    pub const USERNAME: Self = Self(0x0006);
+
+    /// ERROR-CODE (`0x0009`): code and reason in an error response. See
+    /// [`decode_error_code`](crate::decode_error_code).
+    pub const ERROR_CODE: Self = Self(0x0009);
+
+    /// REALM (`0x0014`): the server's credential domain, sent in a 401
+    /// challenge and echoed back by the client (UTF-8).
+    pub const REALM: Self = Self(0x0014);
+
+    /// NONCE (`0x0015`): a server-chosen value the client must echo back,
+    /// so old requests cannot be replayed.
+    pub const NONCE: Self = Self(0x0015);
+
     /// XOR-MAPPED-ADDRESS (`0x0020`): the client's address as the server
     /// saw it. See [`decode_xor_address`](crate::decode_xor_address).
     pub const XOR_MAPPED_ADDRESS: Self = Self(0x0020);
