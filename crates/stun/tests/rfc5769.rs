@@ -5,12 +5,12 @@
 //! The hex is copied from the RFC, four bytes per line as printed there.
 //!
 //! Sections 2.1 to 2.3 use short-term credentials, where the
-//! MESSAGE-INTEGRITY key is the password itself. Section 2.4's
-//! long-term key needs MD5 key derivation, which is not built yet.
+//! MESSAGE-INTEGRITY key is the password itself. Section 2.4 uses
+//! long-term credentials, where the key is MD5(username:realm:password).
 
 use stun::{
     AttributeType, Class, FingerprintError, IntegrityError, Message, MessageType, Method,
-    decode_xor_address,
+    decode_xor_address, long_term_key,
 };
 
 const SOFTWARE: AttributeType = AttributeType(0x8022);
@@ -196,6 +196,21 @@ fn message_integrity_verifies_with_the_password() {
             Err(IntegrityError::Mismatch)
         );
     }
+}
+
+#[test]
+fn long_term_message_integrity_verifies() {
+    let bytes = hex(SAMPLE_LONG_TERM_REQUEST);
+    let message = Message::parse(&bytes).unwrap();
+    // The RFC gives the password before and after SASLprep; the key uses
+    // the processed form, "TheMatrIX".
+    let key = long_term_key("マトリックス".as_bytes(), b"example.org", b"TheMatrIX");
+    assert_eq!(message.verify_integrity(&key), Ok(()));
+    // The raw password is not the key with long-term credentials.
+    assert_eq!(
+        message.verify_integrity(b"TheMatrIX"),
+        Err(IntegrityError::Mismatch)
+    );
 }
 
 #[test]
