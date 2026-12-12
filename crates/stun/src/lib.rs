@@ -4,10 +4,12 @@
 //! buffers that the caller owns. Parsing borrows from the input buffer
 //! and never allocates.
 
+mod address;
 mod attribute;
 mod header;
 mod message_type;
 
+pub use address::{AddressError, decode_xor_address, xor_address};
 pub use attribute::{AttributeError, AttributeType, Attributes, RawAttribute};
 pub use header::{HEADER_LEN, Header, HeaderError, MAGIC_COOKIE, TRANSACTION_ID_LEN};
 pub use message_type::{Class, MessageType, Method};

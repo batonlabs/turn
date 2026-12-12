@@ -31,6 +31,10 @@ const ATTRIBUTE_HEADER_LEN: usize = 4;
 pub struct AttributeType(pub u16);
 
 impl AttributeType {
+    /// XOR-MAPPED-ADDRESS (`0x0020`): the client's address as the server
+    /// saw it. See [`decode_xor_address`](crate::decode_xor_address).
+    pub const XOR_MAPPED_ADDRESS: Self = Self(0x0020);
+
     /// Whether a receiver must understand this attribute.
     ///
     /// Types `0x0000..=0x7FFF` are comprehension-required: a request that
