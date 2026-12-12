@@ -35,6 +35,10 @@ impl AttributeType {
     /// saw it. See [`decode_xor_address`](crate::decode_xor_address).
     pub const XOR_MAPPED_ADDRESS: Self = Self(0x0020);
 
+    /// MESSAGE-INTEGRITY (`0x0008`): HMAC-SHA1 of the message, keyed by
+    /// the password. See [`Message::verify_integrity`](crate::Message::verify_integrity).
+    pub const MESSAGE_INTEGRITY: Self = Self(0x0008);
+
     /// SOFTWARE (`0x8022`): UTF-8 name and version of the sending agent.
     pub const SOFTWARE: Self = Self(0x8022);
 
@@ -59,6 +63,7 @@ impl AttributeType {
 pub struct RawAttribute<'a> {
     attr_type: AttributeType,
     value: &'a [u8],
+    offset: usize,
 }
 
 impl<'a> RawAttribute<'a> {
@@ -73,6 +78,16 @@ impl<'a> RawAttribute<'a> {
     pub fn value(&self) -> &'a [u8] {
         self.value
     }
+
+    /// Where this attribute starts (its type field), counted in bytes
+    /// from the start of the message body.
+    ///
+    /// MESSAGE-INTEGRITY needs it: the HMAC covers every byte before
+    /// the attribute.
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
 }
 
 /// Iterator over the attributes in a message body.
@@ -84,6 +99,8 @@ impl<'a> RawAttribute<'a> {
 pub struct Attributes<'a> {
     /// The bytes not yet read.
     rest: &'a [u8],
+    /// How many bytes of the body have been read so far.
+    offset: usize,
 }
 
 impl<'a> Attributes<'a> {
@@ -91,7 +108,10 @@ impl<'a> Attributes<'a> {
     /// 20-byte header.
     #[must_use]
     pub fn new(body: &'a [u8]) -> Self {
-        Self { rest: body }
+        Self {
+            rest: body,
+            offset: 0,
+        }
     }
 
     fn read_next(&mut self) -> Result<RawAttribute<'a>, AttributeError> {
@@ -115,10 +135,13 @@ impl<'a> Attributes<'a> {
             });
         };
 
+        let offset = self.offset;
+        self.offset += ATTRIBUTE_HEADER_LEN + padded_len;
         self.rest = rest;
         Ok(RawAttribute {
             attr_type,
             value: &value_and_padding[..usize::from(length)],
+            offset,
         })
     }
 }
@@ -216,6 +239,19 @@ mod tests {
             collect(&body),
             vec![Ok((0x8022, b"hello".to_vec())), Ok((0x0025, vec![]))]
         );
+    }
+
+    #[test]
+    fn records_each_attributes_offset() {
+        let body = [
+            0x80, 0x22, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o', 0, 0, 0, // 12 bytes
+            0x00, 0x25, 0x00, 0x00, // starts at 12
+            0x00, 0x26, 0x00, 0x00, // starts at 16
+        ];
+        let offsets: Vec<usize> = Attributes::new(&body)
+            .map(|attr| attr.unwrap().offset())
+            .collect();
+        assert_eq!(offsets, [0, 12, 16]);
     }
 
     #[test]

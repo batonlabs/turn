@@ -4,11 +4,13 @@
 //! catch mistakes that tests built with our own writer would repeat.
 //! The hex is copied from the RFC, four bytes per line as printed there.
 //!
-//! MESSAGE-INTEGRITY is not checked yet; it needs the password-based
-//! HMAC that comes with authentication.
+//! Sections 2.1 to 2.3 use short-term credentials, where the
+//! MESSAGE-INTEGRITY key is the password itself. Section 2.4's
+//! long-term key needs MD5 key derivation, which is not built yet.
 
 use stun::{
-    AttributeType, Class, FingerprintError, Message, MessageType, Method, decode_xor_address,
+    AttributeType, Class, FingerprintError, IntegrityError, Message, MessageType, Method,
+    decode_xor_address,
 };
 
 const SOFTWARE: AttributeType = AttributeType(0x8022);
@@ -57,6 +59,10 @@ const SAMPLE_LONG_TERM_REQUEST: &str = "
     00 14 00 0b  65 78 61 6d  70 6c 65 2e  6f 72 67 00
     00 08 00 14  f6 70 24 65  6d d6 4a 3e  02 b8 e0 71  2e 85 c9 a2  8c a8 96 66
 ";
+
+/// Password for sections 2.1 to 2.3; with short-term credentials it is
+/// also the MESSAGE-INTEGRITY key.
+const PASSWORD: &[u8] = b"VOkJxbRl1RmTxUk/WvJxBt";
 
 /// The transaction ID shared by sections 2.1 to 2.3.
 const TRANSACTION_ID: [u8; 12] = [
@@ -175,6 +181,32 @@ fn sample_request_with_long_term_authentication() {
     );
     assert_eq!(message.attribute(REALM).unwrap().value(), b"example.org");
     assert_eq!(message.verify_fingerprint(), Err(FingerprintError::Missing));
+}
+
+#[test]
+fn message_integrity_verifies_with_the_password() {
+    // In 2.1 FINGERPRINT follows MESSAGE-INTEGRITY, so this only passes if
+    // the HMAC uses a header length that stops at MESSAGE-INTEGRITY.
+    for sample in [SAMPLE_REQUEST, SAMPLE_IPV4_RESPONSE, SAMPLE_IPV6_RESPONSE] {
+        let bytes = hex(sample);
+        let message = Message::parse(&bytes).unwrap();
+        assert_eq!(message.verify_integrity(PASSWORD), Ok(()));
+        assert_eq!(
+            message.verify_integrity(b"wrong password"),
+            Err(IntegrityError::Mismatch)
+        );
+    }
+}
+
+#[test]
+fn a_changed_byte_breaks_message_integrity() {
+    let mut bytes = hex(SAMPLE_IPV4_RESPONSE);
+    bytes[24] ^= 0x01; // inside the SOFTWARE value
+    let message = Message::parse(&bytes).unwrap();
+    assert_eq!(
+        message.verify_integrity(PASSWORD),
+        Err(IntegrityError::Mismatch)
+    );
 }
 
 #[test]

@@ -14,3 +14,5 @@ name = "stun"
 workspace = true
 
 [dependencies]
+hmac = "0.13.0"
+sha1 = "0.11.0"

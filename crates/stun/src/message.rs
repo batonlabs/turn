@@ -2,9 +2,12 @@
 
 use core::fmt;
 
+use hmac::Mac;
+
+use crate::integrity::{INTEGRITY_ATTRIBUTE_LEN, INTEGRITY_LEN, hmac_over};
 use crate::{
     AttributeError, AttributeType, Attributes, FingerprintError, HEADER_LEN, Header, HeaderError,
-    MessageType, RawAttribute, TRANSACTION_ID_LEN, verify_fingerprint,
+    IntegrityError, MessageType, RawAttribute, TRANSACTION_ID_LEN, verify_fingerprint,
 };
 
 /// A parsed STUN message, borrowed from the input buffer.
@@ -88,6 +91,30 @@ impl<'a> Message<'a> {
             }
             _ => Err(FingerprintError::Missing),
         }
+    }
+
+    /// Checks MESSAGE-INTEGRITY with the given key.
+    ///
+    /// For short-term credentials (ICE) the key is the password itself.
+    /// The comparison takes the same time whether or not the values
+    /// match, so timing does not leak how many bytes were right.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`IntegrityError`] if there is no MESSAGE-INTEGRITY
+    /// attribute, its value is not 20 bytes, or the HMAC does not match.
+    pub fn verify_integrity(&self, key: &[u8]) -> Result<(), IntegrityError> {
+        let attr = self
+            .attribute(AttributeType::MESSAGE_INTEGRITY)
+            .ok_or(IntegrityError::Missing)?;
+        if attr.value().len() != INTEGRITY_LEN {
+            return Err(IntegrityError::WrongLength(attr.value().len()));
+        }
+        let start = HEADER_LEN + attr.offset();
+        let end = start + INTEGRITY_ATTRIBUTE_LEN;
+        hmac_over(key, &self.bytes[..start], end)
+            .verify_slice(attr.value())
+            .map_err(|_| IntegrityError::Mismatch)
     }
 
     /// The whole message, header included.

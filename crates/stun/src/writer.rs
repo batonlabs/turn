@@ -10,7 +10,7 @@ use core::net::{IpAddr, SocketAddr};
 
 use crate::{
     AttributeType, HEADER_LEN, MAGIC_COOKIE, MessageType, TRANSACTION_ID_LEN, fingerprint,
-    xor_address,
+    integrity::message_integrity, xor_address,
 };
 
 /// Size of an attribute's type and length fields.
@@ -37,6 +37,8 @@ pub struct MessageWriter<'a> {
     /// Bytes written so far, header included.
     len: usize,
     transaction_id: [u8; TRANSACTION_ID_LEN],
+    /// Set once MESSAGE-INTEGRITY is added; only FINGERPRINT may follow.
+    has_integrity: bool,
     /// Set once FINGERPRINT is added; it must be the last attribute.
     has_fingerprint: bool,
 }
@@ -70,6 +72,7 @@ impl<'a> MessageWriter<'a> {
             buf,
             len: HEADER_LEN,
             transaction_id: *transaction_id,
+            has_integrity: false,
             has_fingerprint: false,
         })
     }
@@ -123,6 +126,25 @@ impl<'a> MessageWriter<'a> {
         Ok(())
     }
 
+    /// Appends MESSAGE-INTEGRITY, an HMAC-SHA1 of everything written so
+    /// far, keyed with `key`. Only FINGERPRINT may be added after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EncodeError`] if the buffer has no room, or if
+    /// MESSAGE-INTEGRITY or FINGERPRINT was already added. On error
+    /// nothing is written.
+    pub fn add_message_integrity(&mut self, key: &[u8]) -> Result<(), EncodeError> {
+        let start = self.len;
+        // `reserve` updates the header length first, so the HMAC covers a
+        // header that counts the MESSAGE-INTEGRITY attribute.
+        self.reserve(AttributeType::MESSAGE_INTEGRITY, 20)?;
+        let value = message_integrity(key, &self.buf[..start], self.len);
+        self.buf[start + ATTRIBUTE_HEADER_LEN..self.len].copy_from_slice(&value);
+        self.has_integrity = true;
+        Ok(())
+    }
+
     /// Appends FINGERPRINT. It must be the last attribute: any later
     /// add returns [`EncodeError::AttributeAfterFingerprint`].
     ///
@@ -158,6 +180,9 @@ impl<'a> MessageWriter<'a> {
         // Check everything before writing anything.
         if self.has_fingerprint {
             return Err(EncodeError::AttributeAfterFingerprint);
+        }
+        if self.has_integrity && attr_type != AttributeType::FINGERPRINT {
+            return Err(EncodeError::AttributeAfterIntegrity);
         }
         let body_len = u16::try_from(end - HEADER_LEN).map_err(|_| EncodeError::MessageTooLong)?;
         let available = self.buf.len();
@@ -196,6 +221,8 @@ pub enum EncodeError {
     },
     /// The body would be longer than the header's 16-bit length allows.
     MessageTooLong,
+    /// MESSAGE-INTEGRITY has been added; only FINGERPRINT may follow it.
+    AttributeAfterIntegrity,
     /// FINGERPRINT has been added, and nothing may follow it.
     AttributeAfterFingerprint,
 }
@@ -210,6 +237,9 @@ impl fmt::Display for EncodeError {
                 write!(f, "attribute value is {len} bytes, the limit is 65535")
             }
             Self::MessageTooLong => f.write_str("message body would exceed 65535 bytes"),
+            Self::AttributeAfterIntegrity => {
+                f.write_str("only FINGERPRINT may follow MESSAGE-INTEGRITY")
+            }
             Self::AttributeAfterFingerprint => {
                 f.write_str("FINGERPRINT must be the last attribute")
             }
@@ -300,6 +330,48 @@ mod tests {
             .map(|attr| decode_xor_address(attr.unwrap().value(), header.transaction_id()).unwrap())
             .collect();
         assert_eq!(decoded, addresses);
+    }
+
+    #[test]
+    fn integrity_and_fingerprint_both_verify() {
+        let mut buf = [0u8; 128];
+        let mut writer = MessageWriter::new(&mut buf, BINDING_SUCCESS, &TRANSACTION_ID).unwrap();
+        writer
+            .add_xor_address(
+                AttributeType::XOR_MAPPED_ADDRESS,
+                "192.0.2.1:32853".parse().unwrap(),
+            )
+            .unwrap();
+        writer.add_message_integrity(b"secret").unwrap();
+        writer.add_fingerprint().unwrap();
+        let message = crate::Message::parse(writer.finish()).unwrap();
+
+        assert_eq!(message.verify_integrity(b"secret"), Ok(()));
+        assert_eq!(
+            message.verify_integrity(b"wrong"),
+            Err(crate::IntegrityError::Mismatch)
+        );
+        assert_eq!(message.verify_fingerprint(), Ok(()));
+    }
+
+    #[test]
+    fn only_fingerprint_may_follow_integrity() {
+        let mut buf = [0u8; 128];
+        let mut writer = MessageWriter::new(&mut buf, BINDING_SUCCESS, &TRANSACTION_ID).unwrap();
+        writer.add_message_integrity(b"secret").unwrap();
+        assert_eq!(
+            writer.add_attribute(AttributeType(0x8022), b"late"),
+            Err(EncodeError::AttributeAfterIntegrity)
+        );
+        assert_eq!(
+            writer.add_message_integrity(b"secret"),
+            Err(EncodeError::AttributeAfterIntegrity)
+        );
+        assert_eq!(writer.add_fingerprint(), Ok(()));
+        assert_eq!(
+            writer.add_message_integrity(b"secret"),
+            Err(EncodeError::AttributeAfterFingerprint)
+        );
     }
 
     #[test]
