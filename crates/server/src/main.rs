@@ -2,13 +2,15 @@
 //!
 //! For each valid Binding request it receives over UDP, it sends back a
 //! Binding success response carrying the address and port the request
-//! came from (XOR-MAPPED-ADDRESS). Anything else is dropped.
+//! came from (XOR-MAPPED-ADDRESS). A request carrying a
+//! comprehension-required attribute it does not know gets a 420 error
+//! instead. Anything else is dropped.
 //!
 //! Usage: `turn-server [listen-address]`, default `0.0.0.0:3478`.
 
 use std::net::{SocketAddr, UdpSocket};
 
-use stun::{AttributeType, Class, Message, MessageType, MessageWriter, Method};
+use stun::{AttributeType, Class, ErrorCode, Message, MessageType, MessageWriter, Method};
 
 /// Default STUN/TURN port (RFC 8489, section 18.6).
 const DEFAULT_LISTEN: &str = "0.0.0.0:3478";
@@ -22,6 +24,19 @@ const MAX_DATAGRAM: usize = 2048;
 
 const BINDING_REQUEST: MessageType = MessageType::new(Method::BINDING, Class::Request);
 const BINDING_SUCCESS: MessageType = MessageType::new(Method::BINDING, Class::SuccessResponse);
+const BINDING_ERROR: MessageType = MessageType::new(Method::BINDING, Class::ErrorResponse);
+
+/// Comprehension-required attributes this server understands. A request
+/// with any other type below `0x8000` is rejected with 420.
+const KNOWN_ATTRIBUTES: &[AttributeType] = &[
+    AttributeType::USERNAME,
+    AttributeType::MESSAGE_INTEGRITY,
+    AttributeType::ERROR_CODE,
+    AttributeType::UNKNOWN_ATTRIBUTES,
+    AttributeType::REALM,
+    AttributeType::NONCE,
+    AttributeType::XOR_MAPPED_ADDRESS,
+];
 
 fn main() -> std::io::Result<()> {
     let listen = std::env::args()
@@ -66,6 +81,20 @@ fn handle<'out>(datagram: &[u8], from: SocketAddr, out: &'out mut [u8]) -> Optio
         return None;
     }
 
+    let unknown = request.unknown_attributes(KNOWN_ATTRIBUTES);
+    if unknown.clone().next().is_some() {
+        let mut writer = MessageWriter::new(out, BINDING_ERROR, request.transaction_id()).ok()?;
+        writer
+            .add_attribute(AttributeType::SOFTWARE, SOFTWARE)
+            .ok()?;
+        writer
+            .add_error_code(ErrorCode::UNKNOWN_ATTRIBUTE, "Unknown Attribute")
+            .ok()?;
+        writer.add_unknown_attributes(unknown).ok()?;
+        writer.add_fingerprint().ok()?;
+        return Some(writer.finish());
+    }
+
     let mut writer = MessageWriter::new(out, BINDING_SUCCESS, request.transaction_id()).ok()?;
     writer
         .add_attribute(AttributeType::SOFTWARE, SOFTWARE)
@@ -80,7 +109,7 @@ fn handle<'out>(datagram: &[u8], from: SocketAddr, out: &'out mut [u8]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stun::decode_xor_address;
+    use stun::{decode_error_code, decode_unknown_attributes, decode_xor_address};
 
     const TRANSACTION_ID: [u8; 12] = [9; 12];
 
@@ -147,5 +176,46 @@ mod tests {
         writer.add_fingerprint().unwrap();
         let success = writer.finish().to_vec();
         assert!(handle(&success, from(), &mut out).is_none());
+    }
+
+    #[test]
+    fn rejects_unknown_comprehension_required_attributes_with_420() {
+        let mut buf = [0u8; 128];
+        let mut writer = MessageWriter::new(&mut buf, BINDING_REQUEST, &TRANSACTION_ID).unwrap();
+        writer.add_attribute(AttributeType(0x0031), b"?").unwrap();
+        writer.add_attribute(AttributeType(0x8031), b"?").unwrap(); // optional: ignored
+        writer.add_attribute(AttributeType(0x0032), b"?").unwrap();
+        writer.add_fingerprint().unwrap();
+        let request = writer.finish().to_vec();
+        let mut out = [0u8; MAX_DATAGRAM];
+
+        let reply = Message::parse(handle(&request, from(), &mut out).unwrap()).unwrap();
+        assert_eq!(reply.message_type(), BINDING_ERROR);
+        assert_eq!(reply.transaction_id(), &TRANSACTION_ID);
+        let error = reply.attribute(AttributeType::ERROR_CODE).unwrap();
+        assert_eq!(
+            decode_error_code(error.value()).unwrap().code,
+            ErrorCode::UNKNOWN_ATTRIBUTE
+        );
+        let listed = reply.attribute(AttributeType::UNKNOWN_ATTRIBUTES).unwrap();
+        let types: Vec<u16> = decode_unknown_attributes(listed.value())
+            .unwrap()
+            .map(|t| t.0)
+            .collect();
+        assert_eq!(types, [0x0031, 0x0032]);
+        assert!(reply.attribute(AttributeType::XOR_MAPPED_ADDRESS).is_none());
+        assert_eq!(reply.verify_fingerprint(), Ok(()));
+    }
+
+    #[test]
+    fn ignores_unknown_comprehension_optional_attributes() {
+        let mut buf = [0u8; 64];
+        let mut writer = MessageWriter::new(&mut buf, BINDING_REQUEST, &TRANSACTION_ID).unwrap();
+        writer.add_attribute(AttributeType(0x8031), b"?").unwrap();
+        let request = writer.finish().to_vec();
+        let mut out = [0u8; MAX_DATAGRAM];
+
+        let reply = Message::parse(handle(&request, from(), &mut out).unwrap()).unwrap();
+        assert_eq!(reply.message_type(), BINDING_SUCCESS);
     }
 }

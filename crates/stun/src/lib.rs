@@ -16,6 +16,7 @@ mod message;
 mod message_type;
 mod nonce;
 mod rest;
+mod unknown_attributes;
 mod writer;
 
 pub use address::{AddressError, decode_xor_address, xor_address};
@@ -30,4 +31,5 @@ pub use message::{Message, MessageError};
 pub use message_type::{Class, MessageType, Method};
 pub use nonce::{NONCE_LEN, Nonce, Nonces};
 pub use rest::{REST_PASSWORD_LEN, RestCredentials};
+pub use unknown_attributes::{UnknownAttributesError, decode_unknown_attributes};
 pub use writer::{EncodeError, MessageWriter};

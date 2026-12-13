@@ -63,7 +63,7 @@ impl<'a> Message<'a> {
     }
 
     /// All attributes, in the order they appear.
-    pub fn attributes(&self) -> impl Iterator<Item = RawAttribute<'a>> + use<'a> {
+    pub fn attributes(&self) -> impl Iterator<Item = RawAttribute<'a>> + Clone + use<'a> {
         // `parse` already walked every attribute without error, so
         // `ok()` never drops anything here.
         Attributes::new(&self.bytes[HEADER_LEN..]).filter_map(Result::ok)
@@ -76,6 +76,25 @@ impl<'a> Message<'a> {
     #[must_use]
     pub fn attribute(&self, attr_type: AttributeType) -> Option<RawAttribute<'a>> {
         self.attributes().find(|attr| attr.attr_type() == attr_type)
+    }
+
+    /// The comprehension-required attributes (types below `0x8000`) whose
+    /// type is not in `known`, in the order they appear.
+    ///
+    /// A request with any of these must be rejected with 420 (Unknown
+    /// Attribute), listing them in UNKNOWN-ATTRIBUTES (RFC 8489, section
+    /// 6.3.1). Comprehension-optional attributes are never returned: they
+    /// may always be ignored.
+    ///
+    /// The iterator is `Clone`, so it can be passed straight to
+    /// [`MessageWriter::add_unknown_attributes`](crate::MessageWriter::add_unknown_attributes).
+    pub fn unknown_attributes<'k>(
+        &self,
+        known: &'k [AttributeType],
+    ) -> impl Iterator<Item = AttributeType> + Clone + use<'a, 'k> {
+        self.attributes()
+            .map(|attr| attr.attr_type())
+            .filter(move |t| t.is_comprehension_required() && !known.contains(t))
     }
 
     /// Checks the FINGERPRINT attribute, which must be the last one.

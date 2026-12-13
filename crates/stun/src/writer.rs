@@ -150,6 +150,32 @@ impl<'a> MessageWriter<'a> {
         Ok(())
     }
 
+    /// Appends UNKNOWN-ATTRIBUTES: each type as 2 bytes, big-endian,
+    /// padded with zeros to a 4-byte boundary like any other value.
+    ///
+    /// Takes an iterator it can walk twice (once to count, once to
+    /// write), so nothing needs to be collected first, for example
+    /// [`Message::unknown_attributes`](crate::Message::unknown_attributes).
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EncodeError`] if there are more than 32767 types or
+    /// the buffer has no room. On error nothing is written.
+    pub fn add_unknown_attributes<I>(&mut self, types: I) -> Result<(), EncodeError>
+    where
+        I: IntoIterator<Item = AttributeType>,
+        I::IntoIter: Clone,
+    {
+        let types = types.into_iter();
+        let len = types.clone().count() * 2;
+        let length = u16::try_from(len).map_err(|_| EncodeError::ValueTooLong { len })?;
+        let slot = self.reserve(AttributeType::UNKNOWN_ATTRIBUTES, length)?;
+        for (chunk, attr_type) in slot.chunks_exact_mut(2).zip(types) {
+            chunk.copy_from_slice(&attr_type.0.to_be_bytes());
+        }
+        Ok(())
+    }
+
     /// Appends MESSAGE-INTEGRITY, an HMAC-SHA1 of everything written so
     /// far, keyed with `key`. Only FINGERPRINT may be added after it.
     ///
@@ -313,6 +339,25 @@ mod tests {
                 0xB7, 0xE7, 0xA7, 0x01, 0xBC, 0x34, 0xD6, 0x86, 0xFA, 0x87, 0xDF, 0xAE, 0x00, 0x20,
                 0x00, 0x08, // XOR-MAPPED-ADDRESS, length 8
                 0x00, 0x01, 0xA1, 0x47, 0xE1, 0x12, 0xA6, 0x43, // IPv4, X-Port, X-Address
+            ]
+        );
+    }
+
+    #[test]
+    fn writes_unknown_attributes_byte_for_byte() {
+        let mut buf = [0xFF; 64];
+        let mut writer = MessageWriter::new(&mut buf, BINDING_SUCCESS, &TRANSACTION_ID).unwrap();
+        writer
+            .add_unknown_attributes([AttributeType(0x0031), AttributeType(0x7ABC)])
+            .unwrap();
+        writer
+            .add_unknown_attributes([AttributeType(0x0042)])
+            .unwrap();
+        assert_eq!(
+            &writer.finish()[20..],
+            [
+                0x00, 0x0A, 0x00, 0x04, 0x00, 0x31, 0x7A, 0xBC, // two types, no padding
+                0x00, 0x0A, 0x00, 0x02, 0x00, 0x42, 0x00, 0x00, // one type, 2 bytes padding
             ]
         );
     }

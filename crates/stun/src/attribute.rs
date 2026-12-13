@@ -34,6 +34,11 @@ impl AttributeType {
     /// USERNAME (`0x0006`): who is sending the request (UTF-8).
     pub const USERNAME: Self = Self(0x0006);
 
+    /// UNKNOWN-ATTRIBUTES (`0x000A`): in a 420 error response, the
+    /// comprehension-required types the server did not understand. See
+    /// [`decode_unknown_attributes`](crate::decode_unknown_attributes).
+    pub const UNKNOWN_ATTRIBUTES: Self = Self(0x000A);
+
     /// ERROR-CODE (`0x0009`): code and reason in an error response. See
     /// [`decode_error_code`](crate::decode_error_code).
     pub const ERROR_CODE: Self = Self(0x0009);
