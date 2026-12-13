@@ -2,7 +2,7 @@
 
 A TURN server written from scratch in Rust, built for performance.
 
-Work in progress. Nothing here is ready to use yet.
+Work in progress. Nothing here is ready to use yet. See [VISION.md](VISION.md) for what we are building, why, and the roadmap.
 
 ## Layout
 
