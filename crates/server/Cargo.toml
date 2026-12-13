@@ -16,5 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+getrandom = "0.4.4"
 mio = { version = "1.2.6", features = ["net", "os-poll"] }
 stun = { package = "batonlabs-stun", path = "../stun" }
+turn = { package = "batonlabs-turn", path = "../turn" }

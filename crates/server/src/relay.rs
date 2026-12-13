@@ -1,0 +1,152 @@
+//! Relay sockets: one UDP socket per allocation, where peers send
+//! traffic for the client.
+//!
+//! Sockets live in a slab, a `Vec` of slots reused through a free list,
+//! and each is registered with the event loop under the token
+//! `slot + 1` (token 0 is the listener). So an event leads straight to
+//! its socket without hashing.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+
+use mio::net::UdpSocket;
+use mio::{Interest, Registry, Token};
+
+/// First port handed out: the start of the dynamic range (RFC 8656,
+/// section 7.2, recommends 49152 to 65535).
+const PORT_MIN: u16 = 49152;
+
+/// How many ports are in 49152 to 65535.
+const PORT_COUNT: u16 = 16384;
+
+/// Random ports tried before giving up. With most ports free, the first
+/// try almost always works; this bounds the work when nearly full.
+const PORT_ATTEMPTS: usize = 32;
+
+/// The relay sockets of every allocation.
+#[derive(Debug)]
+pub struct Relays {
+    /// The address relayed transport addresses are bound on.
+    ip: IpAddr,
+    registry: Registry,
+    slots: Vec<Option<UdpSocket>>,
+    /// Empty slots, reused before the `Vec` grows.
+    free: Vec<usize>,
+    /// Relayed address to slot, to close a socket when its allocation ends.
+    by_addr: HashMap<SocketAddr, usize>,
+}
+
+impl Relays {
+    /// No sockets yet. New ones are bound on `ip` and registered with
+    /// `registry`.
+    pub fn new(ip: IpAddr, registry: Registry) -> Self {
+        Self {
+            ip,
+            registry,
+            slots: Vec::new(),
+            free: Vec::new(),
+            by_addr: HashMap::new(),
+        }
+    }
+
+    /// Binds a socket on a random port from 49152 to 65535, registers
+    /// it for reading, and returns its address.
+    ///
+    /// Random ports make relayed addresses hard to guess (RFC 6056).
+    ///
+    /// # Errors
+    ///
+    /// Fails if no free port was found in [`PORT_ATTEMPTS`] tries, or if
+    /// binding or registering fails for another reason.
+    pub fn open(&mut self) -> io::Result<SocketAddr> {
+        for _ in 0..PORT_ATTEMPTS {
+            let mut socket = match UdpSocket::bind(SocketAddr::new(self.ip, random_port()?)) {
+                Ok(socket) => socket,
+                Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
+                Err(err) => return Err(err),
+            };
+            let addr = socket.local_addr()?;
+            let slot = self.free.pop().unwrap_or(self.slots.len());
+            self.registry
+                .register(&mut socket, Token(slot + 1), Interest::READABLE)?;
+            if slot == self.slots.len() {
+                self.slots.push(Some(socket));
+            } else {
+                self.slots[slot] = Some(socket);
+            }
+            self.by_addr.insert(addr, slot);
+            return Ok(addr);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "no free relay port found",
+        ))
+    }
+
+    /// Deregisters and closes the socket bound to `addr`, if any.
+    pub fn close(&mut self, addr: SocketAddr) {
+        let Some(slot) = self.by_addr.remove(&addr) else {
+            return;
+        };
+        if let Some(mut socket) = self.slots[slot].take() {
+            // Deregistering can only fail if the socket was never
+            // registered; closing it below is what matters.
+            let _ = self.registry.deregister(&mut socket);
+            self.free.push(slot);
+        }
+    }
+
+    /// How many relay sockets are open.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.by_addr.len()
+    }
+}
+
+/// A uniformly random port from 49152 to 65535.
+fn random_port() -> io::Result<u16> {
+    let mut bytes = [0u8; 2];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    // 16384 divides 65536, so the remainder is uniform.
+    Ok(PORT_MIN + u16::from_be_bytes(bytes) % PORT_COUNT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mio::Poll;
+
+    fn relays() -> (Poll, Relays) {
+        let poll = Poll::new().unwrap();
+        let registry = poll.registry().try_clone().unwrap();
+        (poll, Relays::new(IpAddr::from([127, 0, 0, 1]), registry))
+    }
+
+    #[test]
+    fn opens_sockets_on_random_dynamic_ports() {
+        let (_poll, mut relays) = relays();
+        let a = relays.open().unwrap();
+        let b = relays.open().unwrap();
+        assert_ne!(a, b);
+        for addr in [a, b] {
+            assert_eq!(addr.ip(), IpAddr::from([127, 0, 0, 1]));
+            assert!(addr.port() >= PORT_MIN);
+        }
+        assert_eq!(relays.len(), 2);
+    }
+
+    #[test]
+    fn close_frees_the_slot_for_reuse() {
+        let (_poll, mut relays) = relays();
+        let a = relays.open().unwrap();
+        relays.open().unwrap();
+        relays.close(a);
+        relays.close(a); // closing twice is harmless
+        assert_eq!(relays.len(), 1);
+        relays.open().unwrap();
+        // The freed slot was reused instead of growing the slab.
+        assert_eq!(relays.slots.len(), 2);
+        assert_eq!(relays.len(), 2);
+    }
+}

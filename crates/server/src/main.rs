@@ -1,96 +1,118 @@
-//! A STUN Binding server: answers "what is my public address?".
+//! The batonlabs TURN server.
 //!
-//! For each valid Binding request it receives over UDP, it sends back a
-//! Binding success response carrying the address and port the request
-//! came from (XOR-MAPPED-ADDRESS). A request carrying a
-//! comprehension-required attribute it does not know gets a 420 error
-//! instead. Anything else is dropped.
+//! Answers STUN Binding requests, and TURN Allocate requests
+//! authenticated with TURN REST credentials. Relaying data comes next.
 //!
-//! Usage: `turn-server [listen-address]`, default `0.0.0.0:3478`.
+//! ```text
+//! TURN_SECRET=... turn-server [--listen ADDR] [--relay-ip IP] [--realm REALM]
+//! ```
+//!
+//! The shared secret is read from the environment, not the command
+//! line, where any user on the machine could see it with `ps`.
 //!
 //! I/O runs on a mio event loop (epoll on Linux, kqueue on macOS): one
 //! thread waits for any registered socket to become readable, then
-//! drains it. There is one socket for now; relay sockets come next.
+//! drains it.
 
-use std::io::ErrorKind;
-use std::net::SocketAddr;
+mod relay;
+mod server;
+
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token};
+use turn::{FiveTuple, Lifetimes, Transport};
 
-use stun::{AttributeType, Class, ErrorCode, Message, MessageType, MessageWriter, Method};
+use crate::relay::Relays;
+use crate::server::{Config, Server};
 
 /// Default STUN/TURN port (RFC 8489, section 18.6).
 const DEFAULT_LISTEN: &str = "0.0.0.0:3478";
 
-/// Sent in the SOFTWARE attribute of every response.
-const SOFTWARE: &[u8] = concat!("batonlabs-turn ", env!("CARGO_PKG_VERSION")).as_bytes();
+/// Default REALM.
+const DEFAULT_REALM: &str = "batonlabs";
 
 /// Largest datagram we accept. STUN messages that browsers send are a
 /// few hundred bytes at most.
 const MAX_DATAGRAM: usize = 2048;
 
-const BINDING_REQUEST: MessageType = MessageType::new(Method::BINDING, Class::Request);
-const BINDING_SUCCESS: MessageType = MessageType::new(Method::BINDING, Class::SuccessResponse);
-const BINDING_ERROR: MessageType = MessageType::new(Method::BINDING, Class::ErrorResponse);
-
-/// Comprehension-required attributes this server understands. A request
-/// with any other type below `0x8000` is rejected with 420.
-const KNOWN_ATTRIBUTES: &[AttributeType] = &[
-    AttributeType::USERNAME,
-    AttributeType::MESSAGE_INTEGRITY,
-    AttributeType::ERROR_CODE,
-    AttributeType::UNKNOWN_ATTRIBUTES,
-    AttributeType::REALM,
-    AttributeType::NONCE,
-    AttributeType::XOR_MAPPED_ADDRESS,
-];
-
-/// Identifies the listening socket in readiness events.
+/// Identifies the listening socket in readiness events. Relay sockets
+/// use tokens from 1 up.
 const LISTENER: Token = Token(0);
 
 /// Most readiness events taken from the OS per wakeup.
 const EVENTS_CAPACITY: usize = 1024;
 
-fn main() -> std::io::Result<()> {
-    let listen: SocketAddr = std::env::args()
-        .nth(1)
-        .as_deref()
-        .unwrap_or(DEFAULT_LISTEN)
-        .parse()
-        .map_err(|err| std::io::Error::new(ErrorKind::InvalidInput, err))?;
+/// How often expired allocations are cleaned up.
+const TICK: Duration = Duration::from_secs(1);
+
+fn main() -> io::Result<()> {
+    let (listen, config) = parse_args()?;
+
     let mut socket = UdpSocket::bind(listen)?;
-    eprintln!("listening on udp {}", socket.local_addr()?);
+    let local = socket.local_addr()?;
+    eprintln!(
+        "listening on udp {local}, relaying on {}, realm {:?}",
+        config.relay_ip, config.realm
+    );
 
     let mut poll = Poll::new()?;
     poll.registry()
         .register(&mut socket, LISTENER, Interest::READABLE)?;
-    let mut events = Events::with_capacity(EVENTS_CAPACITY);
+    let relays = Relays::new(config.relay_ip, poll.registry().try_clone()?);
 
+    let mut nonce_secret = [0u8; 32];
+    getrandom::fill(&mut nonce_secret).map_err(io::Error::other)?;
+    let mut server = Server::new(&config, &nonce_secret, relays);
+
+    let mut events = Events::with_capacity(EVENTS_CAPACITY);
     let mut request = [0u8; MAX_DATAGRAM];
     let mut response = [0u8; MAX_DATAGRAM];
+    let mut last_expire = 0;
     loop {
-        // Sleep until at least one registered socket is readable.
-        if let Err(err) = poll.poll(&mut events, None) {
+        // Sleep until a socket is readable, or a tick passes.
+        if let Err(err) = poll.poll(&mut events, Some(TICK)) {
             if err.kind() == ErrorKind::Interrupted {
                 continue; // a signal woke us; just wait again
             }
             return Err(err);
         }
+        let now = unix_now();
         for event in &events {
+            // Relay sockets are registered, but relaying is the next step.
             if event.token() == LISTENER {
-                drain(&socket, &mut request, &mut response);
+                drain(
+                    &socket,
+                    local,
+                    &mut server,
+                    now,
+                    &mut request,
+                    &mut response,
+                );
             }
+        }
+        if now != last_expire {
+            server.expire(now);
+            last_expire = now;
         }
     }
 }
 
-/// Answers every datagram waiting on `socket`.
+/// Answers every datagram waiting on the listener.
 ///
 /// mio's readiness is edge-triggered: we are told once that the socket
 /// became readable, not again for each datagram. So keep reading until
 /// the OS says `WouldBlock`, or the rest would wait for the next packet.
-fn drain(socket: &UdpSocket, request: &mut [u8], response: &mut [u8]) {
+fn drain(
+    socket: &UdpSocket,
+    local: SocketAddr,
+    server: &mut Server,
+    now: u64,
+    request: &mut [u8],
+    response: &mut [u8],
+) {
     loop {
         let (len, from) = match socket.recv_from(request) {
             Ok(received) => received,
@@ -100,10 +122,15 @@ fn drain(socket: &UdpSocket, request: &mut [u8], response: &mut [u8]) {
                 continue;
             }
         };
+        let tuple = FiveTuple {
+            client: from,
+            server: local,
+            transport: Transport::Udp,
+        };
 
         // A non-blocking send can fail with WouldBlock if the send buffer
         // is full. The reply is dropped; over UDP the client retransmits.
-        if let Some(reply) = handle(&request[..len], from, response)
+        if let Some(reply) = server.handle(&request[..len], tuple, now, response)
             && let Err(err) = socket.send_to(reply, from)
         {
             eprintln!("send to {from} failed: {err}");
@@ -111,158 +138,60 @@ fn drain(socket: &UdpSocket, request: &mut [u8], response: &mut [u8]) {
     }
 }
 
-/// Builds the reply to one datagram, or returns `None` to drop it.
-///
-/// This does no I/O, so it can be tested without a socket.
-fn handle<'out>(datagram: &[u8], from: SocketAddr, out: &'out mut [u8]) -> Option<&'out [u8]> {
-    // Not STUN, or malformed: drop silently. Replying to garbage would let
-    // anyone use us to send packets at a spoofed address.
-    let request = Message::parse(datagram).ok()?;
-    if request.message_type() != BINDING_REQUEST {
-        return None;
-    }
-    // FINGERPRINT is optional, but if present it must be correct.
-    if request.attribute(AttributeType::FINGERPRINT).is_some()
-        && request.verify_fingerprint().is_err()
-    {
-        return None;
+/// Reads the listen address and settings from the command line and the
+/// environment.
+fn parse_args() -> io::Result<(SocketAddr, Config)> {
+    let invalid = |message: String| io::Error::new(ErrorKind::InvalidInput, message);
+
+    let mut listen = DEFAULT_LISTEN.to_owned();
+    let mut relay_ip = None;
+    let mut realm = DEFAULT_REALM.to_owned();
+    let mut args = std::env::args().skip(1);
+    while let Some(flag) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| invalid(format!("{flag} needs a value")))?;
+        match flag.as_str() {
+            "--listen" => listen = value,
+            "--relay-ip" => relay_ip = Some(value),
+            "--realm" => realm = value,
+            _ => return Err(invalid(format!("unknown flag {flag}"))),
+        }
     }
 
-    let unknown = request.unknown_attributes(KNOWN_ATTRIBUTES);
-    if unknown.clone().next().is_some() {
-        let mut writer = MessageWriter::new(out, BINDING_ERROR, request.transaction_id()).ok()?;
-        writer
-            .add_attribute(AttributeType::SOFTWARE, SOFTWARE)
-            .ok()?;
-        writer
-            .add_error_code(ErrorCode::UNKNOWN_ATTRIBUTE, "Unknown Attribute")
-            .ok()?;
-        writer.add_unknown_attributes(unknown).ok()?;
-        writer.add_fingerprint().ok()?;
-        return Some(writer.finish());
-    }
+    let listen: SocketAddr = listen
+        .parse()
+        .map_err(|err| invalid(format!("--listen: {err}")))?;
+    // Clients and peers must be told a concrete address. If we listen on
+    // all interfaces, which one that is cannot be guessed.
+    let relay_ip: IpAddr = match relay_ip {
+        Some(ip) => ip
+            .parse()
+            .map_err(|err| invalid(format!("--relay-ip: {err}")))?,
+        None if !listen.ip().is_unspecified() => listen.ip(),
+        None => {
+            return Err(invalid(
+                "--relay-ip is required when listening on all interfaces".into(),
+            ));
+        }
+    };
+    let secret = std::env::var("TURN_SECRET")
+        .map_err(|_| invalid("set TURN_SECRET to the TURN REST shared secret".into()))?;
 
-    let mut writer = MessageWriter::new(out, BINDING_SUCCESS, request.transaction_id()).ok()?;
-    writer
-        .add_attribute(AttributeType::SOFTWARE, SOFTWARE)
-        .ok()?;
-    writer
-        .add_xor_address(AttributeType::XOR_MAPPED_ADDRESS, from)
-        .ok()?;
-    writer.add_fingerprint().ok()?;
-    Some(writer.finish())
+    Ok((
+        listen,
+        Config {
+            realm,
+            secret: secret.into_bytes(),
+            relay_ip,
+            lifetimes: Lifetimes::RFC,
+        },
+    ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use stun::{decode_error_code, decode_unknown_attributes, decode_xor_address};
-
-    const TRANSACTION_ID: [u8; 12] = [9; 12];
-
-    fn from() -> SocketAddr {
-        "203.0.113.7:54321".parse().unwrap()
-    }
-
-    fn binding_request(buf: &mut [u8], with_fingerprint: bool) -> Vec<u8> {
-        let mut writer = MessageWriter::new(buf, BINDING_REQUEST, &TRANSACTION_ID).unwrap();
-        if with_fingerprint {
-            writer.add_fingerprint().unwrap();
-        }
-        writer.finish().to_vec()
-    }
-
-    #[test]
-    fn answers_a_binding_request_with_the_senders_address() {
-        let mut buf = [0u8; 64];
-        let request = binding_request(&mut buf, true);
-        let mut out = [0u8; MAX_DATAGRAM];
-
-        let reply = Message::parse(handle(&request, from(), &mut out).unwrap()).unwrap();
-        assert_eq!(reply.message_type(), BINDING_SUCCESS);
-        assert_eq!(reply.transaction_id(), &TRANSACTION_ID);
-        assert_eq!(
-            reply.attribute(AttributeType::SOFTWARE).unwrap().value(),
-            SOFTWARE
-        );
-        let mapped = reply.attribute(AttributeType::XOR_MAPPED_ADDRESS).unwrap();
-        assert_eq!(
-            decode_xor_address(mapped.value(), reply.transaction_id()),
-            Ok(from())
-        );
-        assert_eq!(reply.verify_fingerprint(), Ok(()));
-    }
-
-    #[test]
-    fn answers_a_request_without_fingerprint() {
-        let mut buf = [0u8; 64];
-        let request = binding_request(&mut buf, false);
-        let mut out = [0u8; MAX_DATAGRAM];
-        assert!(handle(&request, from(), &mut out).is_some());
-    }
-
-    #[test]
-    fn drops_a_bad_fingerprint() {
-        let mut buf = [0u8; 64];
-        let mut request = binding_request(&mut buf, true);
-        let last = request.len() - 1;
-        request[last] ^= 0x01;
-        let mut out = [0u8; MAX_DATAGRAM];
-        assert!(handle(&request, from(), &mut out).is_none());
-    }
-
-    #[test]
-    fn drops_non_stun_and_non_requests() {
-        let mut out = [0u8; MAX_DATAGRAM];
-        // An RTP-looking packet.
-        assert!(handle(&[0x80; 40], from(), &mut out).is_none());
-
-        // A Binding success: responses are never answered.
-        let mut buf = [0u8; 64];
-        let mut writer = MessageWriter::new(&mut buf, BINDING_SUCCESS, &TRANSACTION_ID).unwrap();
-        writer.add_fingerprint().unwrap();
-        let success = writer.finish().to_vec();
-        assert!(handle(&success, from(), &mut out).is_none());
-    }
-
-    #[test]
-    fn rejects_unknown_comprehension_required_attributes_with_420() {
-        let mut buf = [0u8; 128];
-        let mut writer = MessageWriter::new(&mut buf, BINDING_REQUEST, &TRANSACTION_ID).unwrap();
-        writer.add_attribute(AttributeType(0x0031), b"?").unwrap();
-        writer.add_attribute(AttributeType(0x8031), b"?").unwrap(); // optional: ignored
-        writer.add_attribute(AttributeType(0x0032), b"?").unwrap();
-        writer.add_fingerprint().unwrap();
-        let request = writer.finish().to_vec();
-        let mut out = [0u8; MAX_DATAGRAM];
-
-        let reply = Message::parse(handle(&request, from(), &mut out).unwrap()).unwrap();
-        assert_eq!(reply.message_type(), BINDING_ERROR);
-        assert_eq!(reply.transaction_id(), &TRANSACTION_ID);
-        let error = reply.attribute(AttributeType::ERROR_CODE).unwrap();
-        assert_eq!(
-            decode_error_code(error.value()).unwrap().code,
-            ErrorCode::UNKNOWN_ATTRIBUTE
-        );
-        let listed = reply.attribute(AttributeType::UNKNOWN_ATTRIBUTES).unwrap();
-        let types: Vec<u16> = decode_unknown_attributes(listed.value())
-            .unwrap()
-            .map(|t| t.0)
-            .collect();
-        assert_eq!(types, [0x0031, 0x0032]);
-        assert!(reply.attribute(AttributeType::XOR_MAPPED_ADDRESS).is_none());
-        assert_eq!(reply.verify_fingerprint(), Ok(()));
-    }
-
-    #[test]
-    fn ignores_unknown_comprehension_optional_attributes() {
-        let mut buf = [0u8; 64];
-        let mut writer = MessageWriter::new(&mut buf, BINDING_REQUEST, &TRANSACTION_ID).unwrap();
-        writer.add_attribute(AttributeType(0x8031), b"?").unwrap();
-        let request = writer.finish().to_vec();
-        let mut out = [0u8; MAX_DATAGRAM];
-
-        let reply = Message::parse(handle(&request, from(), &mut out).unwrap()).unwrap();
-        assert_eq!(reply.message_type(), BINDING_SUCCESS);
-    }
+/// Seconds since the Unix epoch.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }

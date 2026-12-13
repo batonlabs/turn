@@ -10,14 +10,24 @@ Work in progress. Nothing here is ready to use yet. See [VISION.md](VISION.md) f
 |---|---|
 | [`crates/stun`](crates/stun) | STUN messages (RFC 8489): parsing and encoding, no I/O |
 | [`crates/turn`](crates/turn) | TURN (RFC 8656): methods, attributes, error codes, built on `stun`. No I/O |
-| [`crates/server`](crates/server) | The server binary, `turn-server`. Answers STUN Binding requests for now |
+| [`crates/server`](crates/server) | The server binary, `turn-server`: STUN Binding, TURN Allocate. Relaying comes next |
 
 ## Running
 
 ```sh
-cargo run --release -p batonlabs-turn-server            # listens on 0.0.0.0:3478
-cargo run --release -p batonlabs-turn-server -- 127.0.0.1:3478
+# Local: relay sockets bind on the listen address.
+TURN_SECRET=change-me cargo run --release -p batonlabs-turn-server -- --listen 127.0.0.1:3478
+
+# Public: listening on all interfaces needs the address to advertise.
+TURN_SECRET=change-me cargo run --release -p batonlabs-turn-server -- --relay-ip 203.0.113.10
 ```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `TURN_SECRET` (env) | required | Shared secret for [TURN REST credentials](https://datatracker.ietf.org/doc/html/draft-uberti-behave-turn-rest-00). Kept out of argv so `ps` cannot show it |
+| `--listen` | `0.0.0.0:3478` | UDP address for STUN/TURN requests |
+| `--relay-ip` | the listen IP | Address relay sockets bind on and clients are told |
+| `--realm` | `batonlabs` | REALM sent in authentication challenges |
 
 ## License
 
