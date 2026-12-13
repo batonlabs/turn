@@ -11,5 +11,6 @@ pub mod error_code;
 pub mod method;
 
 pub use allocation::{
-    Allocation, AllocationError, Allocations, FiveTuple, Lifetimes, Refreshed, Transport,
+    Allocation, AllocationError, Allocations, FiveTuple, Lifetimes, PERMISSION_LIFETIME, Refreshed,
+    Transport,
 };
