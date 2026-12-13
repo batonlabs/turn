@@ -10,6 +10,8 @@ use core::fmt;
 
 use stun::AttributeType;
 
+use crate::ChannelNumber;
+
 /// CHANNEL-NUMBER (`0x000C`): channel number (2 bytes) then 2 reserved bytes.
 pub const CHANNEL_NUMBER: AttributeType = AttributeType(0x000C);
 
@@ -71,6 +73,27 @@ pub fn decode_lifetime(value: &[u8]) -> Result<u32, TurnAttributeError> {
 #[must_use]
 pub const fn lifetime(seconds: u32) -> [u8; 4] {
     seconds.to_be_bytes()
+}
+
+/// Reads a CHANNEL-NUMBER value: the number in the first 2 bytes. The
+/// last 2 are reserved and ignored.
+///
+/// Returns `Ok(None)` if the number is outside `0x4000` to `0x4FFF`,
+/// which a ChannelBind must reject with 400 (Bad Request).
+///
+/// # Errors
+///
+/// Returns [`TurnAttributeError::WrongLength`] if the value is not 4 bytes.
+pub fn decode_channel_number(value: &[u8]) -> Result<Option<ChannelNumber>, TurnAttributeError> {
+    let [high, low, ..] = fixed::<4>(CHANNEL_NUMBER, value)?;
+    Ok(ChannelNumber::new(u16::from_be_bytes([*high, *low])))
+}
+
+/// The 4-byte CHANNEL-NUMBER value for `channel`, reserved bytes zero.
+#[must_use]
+pub const fn channel_number(channel: ChannelNumber) -> [u8; 4] {
+    let [high, low] = channel.value().to_be_bytes();
+    [high, low, 0, 0]
 }
 
 /// Reads a REQUESTED-TRANSPORT value: the protocol number in the first
@@ -153,6 +176,18 @@ mod tests {
         assert_eq!(decode_requested_transport(&[17, 0, 0, 0]), Ok(17));
         // Reserved bytes must be ignored on reception.
         assert_eq!(decode_requested_transport(&[17, 0xFF, 0xFF, 0xFF]), Ok(17));
+    }
+
+    #[test]
+    fn channel_number_round_trips_and_checks_the_range() {
+        let channel = ChannelNumber::new(0x4001).unwrap();
+        assert_eq!(channel_number(channel), [0x40, 0x01, 0, 0]);
+        assert_eq!(
+            decode_channel_number(&[0x40, 0x01, 0xFF, 0xFF]),
+            Ok(Some(channel))
+        );
+        assert_eq!(decode_channel_number(&[0x7F, 0xFF, 0, 0]), Ok(None));
+        assert!(decode_channel_number(&[0x40, 0x01]).is_err());
     }
 
     #[test]

@@ -5,12 +5,17 @@
 //! traffic. This crate defines those additions on top of the `stun`
 //! crate. Like `stun`, it does no I/O.
 
-pub mod allocation;
+mod allocation;
 pub mod attribute;
+mod channel;
 pub mod error_code;
 pub mod method;
 
 pub use allocation::{
     Allocation, AllocationError, Allocations, FiveTuple, Lifetimes, PERMISSION_LIFETIME, Refreshed,
     Transport,
+};
+pub use channel::{
+    CHANNEL_DATA_HEADER_LEN, ChannelData, ChannelDataError, ChannelNumber, channel_data_header,
+    is_channel_data,
 };
