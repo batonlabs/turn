@@ -16,4 +16,5 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+mio = { version = "1.2.6", features = ["net", "os-poll"] }
 stun = { package = "batonlabs-stun", path = "../stun" }

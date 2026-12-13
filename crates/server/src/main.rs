@@ -7,8 +7,16 @@
 //! instead. Anything else is dropped.
 //!
 //! Usage: `turn-server [listen-address]`, default `0.0.0.0:3478`.
+//!
+//! I/O runs on a mio event loop (epoll on Linux, kqueue on macOS): one
+//! thread waits for any registered socket to become readable, then
+//! drains it. There is one socket for now; relay sockets come next.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+
+use mio::net::UdpSocket;
+use mio::{Events, Interest, Poll, Token};
 
 use stun::{AttributeType, Class, ErrorCode, Message, MessageType, MessageWriter, Method};
 
@@ -38,25 +46,64 @@ const KNOWN_ATTRIBUTES: &[AttributeType] = &[
     AttributeType::XOR_MAPPED_ADDRESS,
 ];
 
+/// Identifies the listening socket in readiness events.
+const LISTENER: Token = Token(0);
+
+/// Most readiness events taken from the OS per wakeup.
+const EVENTS_CAPACITY: usize = 1024;
+
 fn main() -> std::io::Result<()> {
-    let listen = std::env::args()
+    let listen: SocketAddr = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
-    let socket = UdpSocket::bind(&listen)?;
+        .as_deref()
+        .unwrap_or(DEFAULT_LISTEN)
+        .parse()
+        .map_err(|err| std::io::Error::new(ErrorKind::InvalidInput, err))?;
+    let mut socket = UdpSocket::bind(listen)?;
     eprintln!("listening on udp {}", socket.local_addr()?);
+
+    let mut poll = Poll::new()?;
+    poll.registry()
+        .register(&mut socket, LISTENER, Interest::READABLE)?;
+    let mut events = Events::with_capacity(EVENTS_CAPACITY);
 
     let mut request = [0u8; MAX_DATAGRAM];
     let mut response = [0u8; MAX_DATAGRAM];
     loop {
-        let (len, from) = match socket.recv_from(&mut request) {
+        // Sleep until at least one registered socket is readable.
+        if let Err(err) = poll.poll(&mut events, None) {
+            if err.kind() == ErrorKind::Interrupted {
+                continue; // a signal woke us; just wait again
+            }
+            return Err(err);
+        }
+        for event in &events {
+            if event.token() == LISTENER {
+                drain(&socket, &mut request, &mut response);
+            }
+        }
+    }
+}
+
+/// Answers every datagram waiting on `socket`.
+///
+/// mio's readiness is edge-triggered: we are told once that the socket
+/// became readable, not again for each datagram. So keep reading until
+/// the OS says `WouldBlock`, or the rest would wait for the next packet.
+fn drain(socket: &UdpSocket, request: &mut [u8], response: &mut [u8]) {
+    loop {
+        let (len, from) = match socket.recv_from(request) {
             Ok(received) => received,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return,
             Err(err) => {
                 eprintln!("recv error: {err}");
                 continue;
             }
         };
 
-        if let Some(reply) = handle(&request[..len], from, &mut response)
+        // A non-blocking send can fail with WouldBlock if the send buffer
+        // is full. The reply is dropped; over UDP the client retransmits.
+        if let Some(reply) = handle(&request[..len], from, response)
             && let Err(err) = socket.send_to(reply, from)
         {
             eprintln!("send to {from} failed: {err}");
