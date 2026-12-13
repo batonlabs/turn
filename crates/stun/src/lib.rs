@@ -6,6 +6,7 @@
 
 mod address;
 mod attribute;
+mod auth;
 mod credentials;
 mod error_code;
 mod fingerprint;
@@ -18,6 +19,7 @@ mod writer;
 
 pub use address::{AddressError, decode_xor_address, xor_address};
 pub use attribute::{AttributeError, AttributeType, Attributes, RawAttribute};
+pub use auth::{Authentication, Authenticator, Rejection};
 pub use credentials::{LONG_TERM_KEY_LEN, long_term_key};
 pub use error_code::{ErrorCode, ErrorCodeAttribute, ErrorCodeError, decode_error_code};
 pub use fingerprint::{FingerprintError, crc32, fingerprint, verify_fingerprint};
