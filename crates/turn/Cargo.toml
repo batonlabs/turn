@@ -1,0 +1,17 @@
+[package]
+name = "batonlabs-turn"
+version = "0.0.0"
+description = "TURN protocol types and logic (RFC 8656), built on batonlabs-stun"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "turn"
+
+[lints]
+workspace = true
+
+[dependencies]
+stun = { package = "batonlabs-stun", path = "../stun" }

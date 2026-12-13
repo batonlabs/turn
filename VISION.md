@@ -46,7 +46,7 @@ server where:
 | Crate | Role |
 |---|---|
 | `crates/stun` | STUN messages and authentication (RFC 8489). No I/O. |
-| `crates/turn` | TURN allocations, permissions and channels (RFC 8656). No I/O. *(planned)* |
+| `crates/turn` | TURN allocations, permissions and channels (RFC 8656). No I/O. *(in progress)* |
 | `crates/server` | The `turn-server` binary: sockets, timers, configuration. |
 
 ## Roadmap
