@@ -12,8 +12,8 @@ pub mod error_code;
 pub mod method;
 
 pub use allocation::{
-    Allocation, AllocationError, Allocations, FiveTuple, Lifetimes, PERMISSION_LIFETIME, Refreshed,
-    Transport,
+    Allocation, AllocationError, Allocations, CHANNEL_LIFETIME, FiveTuple, Lifetimes,
+    PERMISSION_LIFETIME, Refreshed, Transport,
 };
 pub use channel::{
     CHANNEL_DATA_HEADER_LEN, ChannelData, ChannelDataError, ChannelNumber, channel_data_header,

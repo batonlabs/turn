@@ -9,7 +9,8 @@
 //!
 //! Each allocation also holds permissions: the peer IP addresses allowed
 //! to send to its relayed address (section 9). A packet from any other
-//! IP is dropped.
+//! IP is dropped. And it holds channel bindings (section 12): channel
+//! numbers bound to peer addresses, so data can travel as ChannelData.
 //!
 //! The table does no I/O and reads no clock. The caller binds the
 //! relay sockets, passes the current time (Unix seconds) to each
@@ -20,6 +21,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 use stun::TRANSACTION_ID_LEN;
+
+use crate::ChannelNumber;
 
 /// The transport between client and server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -85,6 +88,17 @@ impl Default for Lifetimes {
 /// 9): the client cannot ask for a different value.
 pub const PERMISSION_LIFETIME: u32 = 300;
 
+/// How long a channel binding lasts, in seconds, unless refreshed by
+/// another ChannelBind (RFC 8656, section 12).
+pub const CHANNEL_LIFETIME: u32 = 600;
+
+/// A channel bound to a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChannelBinding {
+    peer: SocketAddr,
+    expires_at: u64,
+}
+
 /// One allocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Allocation {
@@ -95,6 +109,11 @@ pub struct Allocation {
     /// Peer IP to the time its permission expires, in Unix seconds.
     /// Ports are not part of a permission.
     permissions: HashMap<IpAddr, u64>,
+    /// Channel to peer, for ChannelData from the client.
+    channels: HashMap<ChannelNumber, ChannelBinding>,
+    /// Peer to channel, for data from the peer. Always the exact
+    /// inverse of `channels`, expired bindings included.
+    channel_by_peer: HashMap<SocketAddr, ChannelNumber>,
 }
 
 impl Allocation {
@@ -136,6 +155,24 @@ impl Allocation {
             .is_some_and(|&expires_at| now < expires_at)
     }
 
+    /// The peer bound to `channel` at `now`, if any: where to send the
+    /// data of a ChannelData frame from the client.
+    #[must_use]
+    pub fn channel_peer(&self, channel: ChannelNumber, now: u64) -> Option<SocketAddr> {
+        self.channels
+            .get(&channel)
+            .filter(|binding| now < binding.expires_at)
+            .map(|binding| binding.peer)
+    }
+
+    /// The channel bound to `peer` at `now`, if any. Data from a peer
+    /// with a channel must be sent to the client as ChannelData.
+    #[must_use]
+    pub fn peer_channel(&self, peer: SocketAddr, now: u64) -> Option<ChannelNumber> {
+        let channel = *self.channel_by_peer.get(&peer)?;
+        self.channel_peer(channel, now).map(|_| channel)
+    }
+
     /// Seconds left at `now`, for the LIFETIME attribute in responses.
     #[must_use]
     pub fn remaining(&self, now: u64) -> u32 {
@@ -150,7 +187,7 @@ pub enum Refreshed {
     /// The allocation now lives this many more seconds.
     Extended(u32),
     /// LIFETIME was 0: the allocation was deleted. Close its relay socket.
-    Deleted(Allocation),
+    Deleted(Box<Allocation>),
 }
 
 /// All allocations on the server, by 5-tuple and by relayed address.
@@ -207,6 +244,8 @@ impl Allocations {
             transaction_id: *transaction_id,
             expires_at: now + u64::from(self.lifetimes.grant(requested)),
             permissions: HashMap::new(),
+            channels: HashMap::new(),
+            channel_by_peer: HashMap::new(),
         };
         self.by_relayed.insert(relayed, tuple);
         Ok(self.by_tuple.entry(tuple).or_insert(allocation))
@@ -244,7 +283,7 @@ impl Allocations {
         if requested == Some(0) {
             return self
                 .remove(tuple)
-                .map(Refreshed::Deleted)
+                .map(|allocation| Refreshed::Deleted(Box::new(allocation)))
                 .ok_or(AllocationError::NotFound);
         }
         let allocation = self
@@ -293,6 +332,68 @@ impl Allocations {
         Ok(())
     }
 
+    /// Binds `channel` to `peer`, or refreshes the binding, for
+    /// [`CHANNEL_LIFETIME`] seconds (RFC 8656, section 12.2). Also
+    /// installs or refreshes a permission for the peer's IP.
+    ///
+    /// A binding is unique both ways: while it lives, the channel cannot
+    /// be bound to another peer, nor the peer to another channel. Once
+    /// expired, either can be reused.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocationError::NotFound`] if `tuple` has no allocation (437),
+    /// [`AllocationError::PeerFamilyMismatch`] if the peer's family
+    /// differs from the relayed address (443), or
+    /// [`AllocationError::ChannelConflict`] if the channel or the peer
+    /// is bound to something else (400). On error nothing changes.
+    pub fn bind_channel(
+        &mut self,
+        tuple: &FiveTuple,
+        channel: ChannelNumber,
+        peer: SocketAddr,
+        now: u64,
+    ) -> Result<(), AllocationError> {
+        let allocation = self
+            .by_tuple
+            .get_mut(tuple)
+            .ok_or(AllocationError::NotFound)?;
+        if peer.is_ipv4() != allocation.relayed.is_ipv4() {
+            return Err(AllocationError::PeerFamilyMismatch);
+        }
+        if allocation
+            .channel_peer(channel, now)
+            .is_some_and(|bound| bound != peer)
+            || allocation
+                .peer_channel(peer, now)
+                .is_some_and(|bound| bound != channel)
+        {
+            return Err(AllocationError::ChannelConflict);
+        }
+
+        // Anything still recorded for this channel or peer is either this
+        // same binding or an expired one: clear it from both maps.
+        if let Some(old) = allocation.channels.remove(&channel) {
+            allocation.channel_by_peer.remove(&old.peer);
+        }
+        if let Some(old) = allocation.channel_by_peer.remove(&peer) {
+            allocation.channels.remove(&old);
+        }
+
+        allocation.channels.insert(
+            channel,
+            ChannelBinding {
+                peer,
+                expires_at: now + u64::from(CHANNEL_LIFETIME),
+            },
+        );
+        allocation.channel_by_peer.insert(peer, channel);
+        allocation
+            .permissions
+            .insert(peer.ip(), now + u64::from(PERMISSION_LIFETIME));
+        Ok(())
+    }
+
     /// Removes the allocation for `tuple` and returns it.
     pub fn remove(&mut self, tuple: &FiveTuple) -> Option<Allocation> {
         let allocation = self.by_tuple.remove(tuple)?;
@@ -302,7 +403,8 @@ impl Allocations {
 
     /// Removes every allocation that has expired at `now` and returns
     /// them, so the caller can close their relay sockets. Also drops
-    /// expired permissions from the allocations that remain.
+    /// expired permissions and channel bindings from the allocations
+    /// that remain.
     ///
     /// Call it periodically, for example once a second. Until it runs,
     /// an expired allocation is still found by lookups. Expired
@@ -319,6 +421,13 @@ impl Allocations {
             allocation
                 .permissions
                 .retain(|_, &mut expires_at| now < expires_at);
+            let Allocation {
+                channels,
+                channel_by_peer,
+                ..
+            } = allocation;
+            channels.retain(|_, binding| now < binding.expires_at);
+            channel_by_peer.retain(|_, channel| channels.contains_key(channel));
         }
         expired
     }
@@ -348,6 +457,9 @@ pub enum AllocationError {
     /// A peer address is not the same family (IPv4 or IPv6) as the
     /// relayed address.
     PeerFamilyMismatch,
+    /// The channel is bound to another peer, or the peer to another
+    /// channel.
+    ChannelConflict,
 }
 
 impl core::fmt::Display for AllocationError {
@@ -357,6 +469,7 @@ impl core::fmt::Display for AllocationError {
             Self::NotFound => "the 5-tuple has no allocation",
             Self::RelayedInUse => "the relayed address belongs to another allocation",
             Self::PeerFamilyMismatch => "the peer address family differs from the relayed address",
+            Self::ChannelConflict => "the channel or the peer is bound to something else",
         })
     }
 }
@@ -580,5 +693,156 @@ mod tests {
         let allocation = table.get(&tuple(5000)).unwrap();
         assert_eq!(allocation.permissions.len(), 1);
         assert!(allocation.is_permitted(ip(3), NOW + 300));
+    }
+
+    fn channel(value: u16) -> ChannelNumber {
+        ChannelNumber::new(value).unwrap()
+    }
+
+    fn peer(last: u8, port: u16) -> SocketAddr {
+        SocketAddr::new(ip(last), port)
+    }
+
+    #[test]
+    fn binds_a_channel_both_ways_and_installs_a_permission() {
+        let mut table = with_allocation();
+        table
+            .bind_channel(&tuple(5000), channel(0x4000), peer(2, 4000), NOW)
+            .unwrap();
+        let allocation = table.get(&tuple(5000)).unwrap();
+        assert_eq!(
+            allocation.channel_peer(channel(0x4000), NOW),
+            Some(peer(2, 4000))
+        );
+        assert_eq!(
+            allocation.peer_channel(peer(2, 4000), NOW),
+            Some(channel(0x4000))
+        );
+        assert!(allocation.is_permitted(ip(2), NOW));
+        // The channel is for one exact address; the permission covers the IP.
+        assert_eq!(allocation.peer_channel(peer(2, 4001), NOW), None);
+    }
+
+    #[test]
+    fn channels_last_600_seconds_and_rebinding_refreshes() {
+        let mut table = with_allocation();
+        table
+            .bind_channel(&tuple(5000), channel(0x4000), peer(2, 4000), NOW)
+            .unwrap();
+        let allocation = table.get(&tuple(5000)).unwrap();
+        assert!(
+            allocation
+                .channel_peer(channel(0x4000), NOW + 599)
+                .is_some()
+        );
+        assert!(
+            allocation
+                .channel_peer(channel(0x4000), NOW + 600)
+                .is_none()
+        );
+        assert!(allocation.peer_channel(peer(2, 4000), NOW + 600).is_none());
+
+        // Same channel, same peer: a refresh, not a conflict.
+        table
+            .bind_channel(&tuple(5000), channel(0x4000), peer(2, 4000), NOW + 500)
+            .unwrap();
+        let allocation = table.get(&tuple(5000)).unwrap();
+        assert!(
+            allocation
+                .channel_peer(channel(0x4000), NOW + 1099)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_live_binding_is_unique_both_ways() {
+        let mut table = with_allocation();
+        table
+            .bind_channel(&tuple(5000), channel(0x4000), peer(2, 4000), NOW)
+            .unwrap();
+        // The channel to another peer.
+        assert_eq!(
+            table.bind_channel(&tuple(5000), channel(0x4000), peer(3, 4000), NOW),
+            Err(AllocationError::ChannelConflict)
+        );
+        // The peer to another channel.
+        assert_eq!(
+            table.bind_channel(&tuple(5000), channel(0x4001), peer(2, 4000), NOW),
+            Err(AllocationError::ChannelConflict)
+        );
+        // Nothing changed, and no permission for peer 3 was installed.
+        let allocation = table.get(&tuple(5000)).unwrap();
+        assert_eq!(
+            allocation.channel_peer(channel(0x4000), NOW),
+            Some(peer(2, 4000))
+        );
+        assert_eq!(allocation.channel_peer(channel(0x4001), NOW), None);
+        assert!(!allocation.is_permitted(ip(3), NOW));
+    }
+
+    #[test]
+    fn an_expired_binding_can_be_reused_either_way() {
+        let mut table = with_allocation();
+        table
+            .bind_channel(&tuple(5000), channel(0x4000), peer(2, 4000), NOW)
+            .unwrap();
+        let later = NOW + 600;
+        // The expired channel goes to a new peer...
+        table
+            .bind_channel(&tuple(5000), channel(0x4000), peer(3, 4000), later)
+            .unwrap();
+        // ...and the old peer can take a new channel.
+        table
+            .bind_channel(&tuple(5000), channel(0x4001), peer(2, 4000), later)
+            .unwrap();
+        let allocation = table.get(&tuple(5000)).unwrap();
+        assert_eq!(
+            allocation.channel_peer(channel(0x4000), later),
+            Some(peer(3, 4000))
+        );
+        assert_eq!(
+            allocation.channel_peer(channel(0x4001), later),
+            Some(peer(2, 4000))
+        );
+        assert_eq!(
+            allocation.peer_channel(peer(2, 4000), later),
+            Some(channel(0x4001))
+        );
+        // No stale entries left behind in either map.
+        assert_eq!(allocation.channels.len(), 2);
+        assert_eq!(allocation.channel_by_peer.len(), 2);
+    }
+
+    #[test]
+    fn bind_channel_checks_allocation_and_family() {
+        let mut table = with_allocation();
+        let v6: SocketAddr = "[2001:db8::1]:4000".parse().unwrap();
+        assert_eq!(
+            table.bind_channel(&tuple(5000), channel(0x4000), v6, NOW),
+            Err(AllocationError::PeerFamilyMismatch)
+        );
+        assert_eq!(
+            table.bind_channel(&tuple(5001), channel(0x4000), peer(2, 4000), NOW),
+            Err(AllocationError::NotFound)
+        );
+    }
+
+    #[test]
+    fn expire_drops_expired_bindings_from_both_maps() {
+        let mut table = with_allocation();
+        table
+            .bind_channel(&tuple(5000), channel(0x4000), peer(2, 4000), NOW)
+            .unwrap();
+        table
+            .bind_channel(&tuple(5000), channel(0x4001), peer(3, 4000), NOW + 100)
+            .unwrap();
+        assert!(table.expire(NOW + 600).is_empty());
+        let allocation = table.get(&tuple(5000)).unwrap();
+        assert_eq!(allocation.channels.len(), 1);
+        assert_eq!(allocation.channel_by_peer.len(), 1);
+        assert_eq!(
+            allocation.peer_channel(peer(3, 4000), NOW + 600),
+            Some(channel(0x4001))
+        );
     }
 }
