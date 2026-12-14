@@ -4,17 +4,19 @@
 //! module wires them together. Its only I/O is opening and closing
 //! relay sockets through [`Relays`].
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use stun::{
     AttributeType, Authentication, Authenticator, Class, EncodeError, ErrorCode, Message,
     MessageType, MessageWriter, Method, Nonces, RestCredentials, TRANSACTION_ID_LEN,
+    decode_xor_address,
 };
 use turn::attribute::{
-    CHANNEL_NUMBER, DATA, LIFETIME, PROTOCOL_UDP, REQUESTED_TRANSPORT, XOR_PEER_ADDRESS,
-    XOR_RELAYED_ADDRESS, decode_lifetime, decode_requested_transport, lifetime,
+    CHANNEL_NUMBER, DATA, LIFETIME, PROTOCOL_UDP, REQUESTED_TRANSPORT, TurnAttributeError,
+    XOR_PEER_ADDRESS, XOR_RELAYED_ADDRESS, decode_channel_number, decode_lifetime,
+    decode_requested_transport, lifetime,
 };
-use turn::{Allocations, FiveTuple, Lifetimes, error_code, method};
+use turn::{AllocationError, Allocations, FiveTuple, Lifetimes, Refreshed, error_code, method};
 
 use crate::relay::Relays;
 
@@ -47,7 +49,9 @@ const KNOWN_ATTRIBUTES: &[AttributeType] = &[
 ];
 
 /// Settings that do not change while the server runs.
-#[derive(Clone, Debug)]
+///
+/// Not `Debug`: it holds the shared secret.
+#[derive(Clone)]
 pub struct Config {
     /// The REALM sent in challenges, part of every long-term key.
     pub realm: String,
@@ -67,6 +71,7 @@ pub struct Config {
 /// never end up in a log.
 pub struct Server {
     realm: String,
+    relay_ip: IpAddr,
     auth: Authenticator,
     rest: RestCredentials,
     allocations: Allocations,
@@ -79,6 +84,7 @@ impl Server {
     pub fn new(config: &Config, nonce_secret: &[u8], relays: Relays) -> Self {
         Self {
             realm: config.realm.clone(),
+            relay_ip: config.relay_ip,
             auth: Authenticator::new(&config.realm, Nonces::new(nonce_secret, NONCE_LIFETIME)),
             rest: RestCredentials::new(&config.secret),
             allocations: Allocations::new(config.lifetimes),
@@ -110,7 +116,10 @@ impl Server {
 
         match request.message_type().method {
             Method::BINDING => binding(&request, tuple.client, out),
-            method::ALLOCATE => self.allocate(&request, tuple, now, out),
+            method::ALLOCATE
+            | method::REFRESH
+            | method::CREATE_PERMISSION
+            | method::CHANNEL_BIND => self.turn_request(&request, tuple, now, out),
             _ => None,
         }
     }
@@ -123,14 +132,19 @@ impl Server {
         }
     }
 
-    /// Handles an Allocate request (RFC 8656, section 7.2).
-    fn allocate<'out>(
+    /// Authenticates a TURN request, then passes it to its handler.
+    ///
+    /// Every TURN request must be authenticated (RFC 8656, section 5).
+    /// All but Allocate also act on the client's allocation, which must
+    /// exist (437) and belong to the same user (441).
+    fn turn_request<'out>(
         &mut self,
         request: &Message<'_>,
         tuple: FiveTuple,
         now: u64,
         out: &'out mut [u8],
     ) -> Option<&'out [u8]> {
+        let request_method = request.message_type().method;
         let id = request.transaction_id();
         let rest = &self.rest;
         let realm = self.realm.as_bytes();
@@ -140,68 +154,87 @@ impl Server {
             Authentication::Authenticated { username, key } => (username, key),
             Authentication::Rejected(rejection) => {
                 // No MESSAGE-INTEGRITY: the client has not proved who it is.
-                return reply(out, error(method::ALLOCATE), id, None, |w| {
+                return reply(out, error(request_method), id, None, |w| {
                     self.auth.write_rejection(w, rejection, tuple.client, now)
                 });
             }
         };
-        // From here the client is authenticated, so every response carries
-        // MESSAGE-INTEGRITY keyed with its key.
-        let fail = |out, code, reason| {
-            reply(out, error(method::ALLOCATE), id, Some(&key), |w| {
-                w.add_error_code(code, reason)
-            })
+        let respond = Responder {
+            method: request_method,
+            id,
+            key: &key,
         };
 
         let unknown = request.unknown_attributes(KNOWN_ATTRIBUTES);
         if unknown.clone().next().is_some() {
-            return reply(out, error(method::ALLOCATE), id, Some(&key), |w| {
+            return reply(out, error(request_method), id, Some(&key), |w| {
                 w.add_error_code(ErrorCode::UNKNOWN_ATTRIBUTE, "Unknown Attribute")?;
                 w.add_unknown_attributes(unknown)
             });
         }
 
+        if request_method == method::ALLOCATE {
+            return self.allocate(request, tuple, username, now, &respond, out);
+        }
+        let Some(allocation) = self.allocations.get(&tuple) else {
+            return respond.fail(out, error_code::ALLOCATION_MISMATCH, "Allocation Mismatch");
+        };
+        if allocation.username().as_bytes() != username {
+            return respond.fail(out, error_code::WRONG_CREDENTIALS, "Wrong Credentials");
+        }
+        match request_method {
+            method::REFRESH => self.refresh(request, tuple, now, &respond, out),
+            method::CREATE_PERMISSION => self.create_permission(request, tuple, now, &respond, out),
+            _ => self.channel_bind(request, tuple, now, &respond, out),
+        }
+    }
+
+    /// Handles an Allocate request (RFC 8656, section 7.2).
+    fn allocate<'out>(
+        &mut self,
+        request: &Message<'_>,
+        tuple: FiveTuple,
+        username: &[u8],
+        now: u64,
+        respond: &Responder<'_>,
+        out: &'out mut [u8],
+    ) -> Option<&'out [u8]> {
+        let id = request.transaction_id();
         if let Some(existing) = self.allocations.get(&tuple) {
             // The same transaction again: our success response was lost, so
             // send it again. Anything else on this 5-tuple is a mismatch.
             if existing.transaction_id() == id {
                 let (relayed, remaining) = (existing.relayed(), existing.remaining(now));
-                return allocate_success(out, id, &key, relayed, tuple.client, remaining);
+                return allocated(respond, out, relayed, tuple.client, remaining);
             }
-            return fail(out, error_code::ALLOCATION_MISMATCH, "Allocation Mismatch");
+            return respond.fail(out, error_code::ALLOCATION_MISMATCH, "Allocation Mismatch");
         }
 
         let Some(transport) = request.attribute(REQUESTED_TRANSPORT) else {
-            return fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
+            return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
         };
         match decode_requested_transport(transport.value()) {
             Ok(PROTOCOL_UDP) => {}
             Ok(_) => {
-                return fail(
+                return respond.fail(
                     out,
                     error_code::UNSUPPORTED_TRANSPORT_PROTOCOL,
                     "Unsupported Transport Protocol",
                 );
             }
-            Err(_) => return fail(out, ErrorCode::BAD_REQUEST, "Bad Request"),
+            Err(_) => return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request"),
         }
-        let requested = match request
-            .attribute(LIFETIME)
-            .map(|a| decode_lifetime(a.value()))
-        {
-            None => None,
-            Some(Ok(seconds)) => Some(seconds),
-            Some(Err(_)) => return fail(out, ErrorCode::BAD_REQUEST, "Bad Request"),
-        };
-        let Ok(username) = core::str::from_utf8(username) else {
-            return fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
+        let (Ok(requested), Ok(username)) =
+            (requested_lifetime(request), core::str::from_utf8(username))
+        else {
+            return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
         };
 
         let relayed = match self.relays.open() {
             Ok(relayed) => relayed,
             Err(err) => {
                 eprintln!("no relay socket for {}: {err}", tuple.client);
-                return fail(
+                return respond.fail(
                     out,
                     error_code::INSUFFICIENT_CAPACITY,
                     "Insufficient Capacity",
@@ -214,15 +247,104 @@ impl Server {
         {
             Ok(allocation) => {
                 let remaining = allocation.remaining(now);
-                allocate_success(out, id, &key, relayed, tuple.client, remaining)
+                allocated(respond, out, relayed, tuple.client, remaining)
             }
             // Checked above, so this would be a bug: fail safely.
             Err(err) => {
                 eprintln!("allocation for {} failed: {err}", tuple.client);
                 self.relays.close(relayed);
-                fail(out, ErrorCode::SERVER_ERROR, "Server Error")
+                respond.fail(out, ErrorCode::SERVER_ERROR, "Server Error")
             }
         }
+    }
+
+    /// Handles a Refresh request (RFC 8656, section 8.2): extends the
+    /// allocation, or deletes it if LIFETIME is 0.
+    fn refresh<'out>(
+        &mut self,
+        request: &Message<'_>,
+        tuple: FiveTuple,
+        now: u64,
+        respond: &Responder<'_>,
+        out: &'out mut [u8],
+    ) -> Option<&'out [u8]> {
+        let Ok(requested) = requested_lifetime(request) else {
+            return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
+        };
+        let seconds = match self.allocations.refresh(&tuple, requested, now) {
+            Ok(Refreshed::Extended(seconds)) => seconds,
+            Ok(Refreshed::Deleted(allocation)) => {
+                self.relays.close(allocation.relayed());
+                0
+            }
+            Err(_) => {
+                return respond.fail(out, error_code::ALLOCATION_MISMATCH, "Allocation Mismatch");
+            }
+        };
+        respond.ok(out, |w| w.add_attribute(LIFETIME, &lifetime(seconds)))
+    }
+
+    /// Handles a CreatePermission request (RFC 8656, section 10.2): one
+    /// permission per XOR-PEER-ADDRESS, all or nothing.
+    fn create_permission<'out>(
+        &mut self,
+        request: &Message<'_>,
+        tuple: FiveTuple,
+        now: u64,
+        respond: &Responder<'_>,
+        out: &'out mut [u8],
+    ) -> Option<&'out [u8]> {
+        let id = request.transaction_id();
+        let peers = request
+            .attributes()
+            .filter(|attr| attr.attr_type() == XOR_PEER_ADDRESS)
+            .map(|attr| decode_xor_address(attr.value(), id));
+        if peers.clone().next().is_none() || peers.clone().any(|peer| peer.is_err()) {
+            return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
+        }
+        let peers = peers.flatten().map(|peer| peer.ip());
+        if !peers.clone().all(|ip| peer_allowed(ip, self.relay_ip)) {
+            return respond.fail(out, error_code::FORBIDDEN, "Forbidden");
+        }
+        match self.allocations.create_permissions(&tuple, peers, now) {
+            Ok(()) => respond.ok(out, |_| Ok(())),
+            Err(err) => fail_with(respond, out, err),
+        }
+    }
+
+    /// Handles a ChannelBind request (RFC 8656, section 12.2).
+    fn channel_bind<'out>(
+        &mut self,
+        request: &Message<'_>,
+        tuple: FiveTuple,
+        now: u64,
+        respond: &Responder<'_>,
+        out: &'out mut [u8],
+    ) -> Option<&'out [u8]> {
+        let id = request.transaction_id();
+        let channel = request
+            .attribute(CHANNEL_NUMBER)
+            .map(|attr| decode_channel_number(attr.value()));
+        let peer = request
+            .attribute(XOR_PEER_ADDRESS)
+            .map(|attr| decode_xor_address(attr.value(), id));
+        // Both must be present and valid, and the channel in range.
+        let (Some(Ok(Some(channel))), Some(Ok(peer))) = (channel, peer) else {
+            return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
+        };
+        if !peer_allowed(peer.ip(), self.relay_ip) {
+            return respond.fail(out, error_code::FORBIDDEN, "Forbidden");
+        }
+        match self.allocations.bind_channel(&tuple, channel, peer, now) {
+            Ok(()) => respond.ok(out, |_| Ok(())),
+            Err(err) => fail_with(respond, out, err),
+        }
+    }
+
+    /// The allocation on `tuple`, if any.
+    #[cfg(test)]
+    pub fn allocation(&self, tuple: &FiveTuple) -> Option<&turn::Allocation> {
+        self.allocations.get(tuple)
     }
 
     /// How many allocations exist.
@@ -236,6 +358,106 @@ impl Server {
     pub fn relay_count(&self) -> usize {
         self.relays.len()
     }
+}
+
+/// Writes the responses to one authenticated request. Every one carries
+/// MESSAGE-INTEGRITY keyed with the client's key.
+struct Responder<'a> {
+    method: Method,
+    id: &'a [u8; TRANSACTION_ID_LEN],
+    key: &'a [u8],
+}
+
+impl Responder<'_> {
+    /// A success response with the attributes `body` adds.
+    fn ok<'out>(
+        &self,
+        out: &'out mut [u8],
+        body: impl FnOnce(&mut MessageWriter<'_>) -> Result<(), EncodeError>,
+    ) -> Option<&'out [u8]> {
+        reply(out, success(self.method), self.id, Some(self.key), body)
+    }
+
+    /// An error response with this code and reason.
+    fn fail<'out>(&self, out: &'out mut [u8], code: ErrorCode, reason: &str) -> Option<&'out [u8]> {
+        reply(out, error(self.method), self.id, Some(self.key), |w| {
+            w.add_error_code(code, reason)
+        })
+    }
+}
+
+/// The error response for a failed table operation.
+fn fail_with<'out>(
+    respond: &Responder<'_>,
+    out: &'out mut [u8],
+    err: AllocationError,
+) -> Option<&'out [u8]> {
+    match err {
+        AllocationError::PeerFamilyMismatch => respond.fail(
+            out,
+            error_code::PEER_ADDRESS_FAMILY_MISMATCH,
+            "Peer Address Family Mismatch",
+        ),
+        AllocationError::ChannelConflict => {
+            respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request")
+        }
+        AllocationError::NotFound | AllocationError::Exists | AllocationError::RelayedInUse => {
+            respond.fail(out, error_code::ALLOCATION_MISMATCH, "Allocation Mismatch")
+        }
+    }
+}
+
+/// The LIFETIME the request asks for, if it has one.
+fn requested_lifetime(request: &Message<'_>) -> Result<Option<u32>, TurnAttributeError> {
+    request
+        .attribute(LIFETIME)
+        .map(|attr| decode_lifetime(attr.value()))
+        .transpose()
+}
+
+/// Whether the relay may send to `ip`.
+///
+/// Without this check, a client could use the relay to reach addresses
+/// only the server can: its own loopback, the private network it sits
+/// in, or the cloud metadata service at 169.254.169.254. That is the
+/// classic TURN server-side request forgery hole, so those ranges are
+/// refused with 403 (RFC 8656 allows restricting peers this way).
+///
+/// Our own relay address is always allowed: two clients of this server
+/// relaying to each other is normal.
+fn peer_allowed(ip: IpAddr, relay_ip: IpAddr) -> bool {
+    if ip == relay_ip {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(ip) => public_v4(ip),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            // ::ffff:a.b.c.d reaches the IPv4 address a.b.c.d.
+            Some(mapped) => public_v4(mapped),
+            None => {
+                !(ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_multicast()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local())
+            }
+        },
+    }
+}
+
+/// Whether an IPv4 address is outside the private and special ranges.
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        // 0.0.0.0/8, "this network".
+        || first == 0
+        // 100.64.0.0/10, carrier-grade NAT.
+        || (first == 100 && (64..128).contains(&second)))
 }
 
 /// Answers a Binding request with the client's address (RFC 8489).
@@ -260,15 +482,14 @@ fn binding<'out>(
 
 /// The Allocate success response: where the relay is, where the client
 /// is, and how long the allocation lives.
-fn allocate_success<'out>(
+fn allocated<'out>(
+    respond: &Responder<'_>,
     out: &'out mut [u8],
-    id: &[u8; TRANSACTION_ID_LEN],
-    key: &[u8],
     relayed: SocketAddr,
     client: SocketAddr,
     remaining: u32,
 ) -> Option<&'out [u8]> {
-    reply(out, success(method::ALLOCATE), id, Some(key), |w| {
+    respond.ok(out, |w| {
         w.add_xor_address(XOR_RELAYED_ADDRESS, relayed)?;
         w.add_xor_address(AttributeType::XOR_MAPPED_ADDRESS, client)?;
         w.add_attribute(LIFETIME, &lifetime(remaining))
@@ -568,5 +789,226 @@ mod tests {
         let w = MessageWriter::new(&mut buf, success(Method::BINDING), &ID).unwrap();
         let response = w.finish().to_vec();
         assert!(server.handle(&response, tuple(), NOW, &mut out).is_none());
+    }
+
+    /// Builds an authenticated request from `who`, with the attributes
+    /// `extra` adds.
+    fn authed(
+        method: Method,
+        who: &Client,
+        nonce: &[u8],
+        extra: impl FnOnce(&mut MessageWriter<'_>),
+    ) -> Vec<u8> {
+        let mut buf = [0u8; MAX];
+        let mut w =
+            MessageWriter::new(&mut buf, MessageType::new(method, Class::Request), &[5; 12])
+                .unwrap();
+        extra(&mut w);
+        w.add_attribute(AttributeType::USERNAME, who.username.as_bytes())
+            .unwrap();
+        w.add_attribute(AttributeType::REALM, REALM.as_bytes())
+            .unwrap();
+        w.add_attribute(AttributeType::NONCE, nonce).unwrap();
+        w.add_message_integrity(&who.key).unwrap();
+        w.finish().to_vec()
+    }
+
+    /// A server where alice has an allocation; returns the nonce too.
+    fn with_allocation() -> (Poll, Server, Vec<u8>) {
+        let (poll, mut server) = server();
+        let nonce = challenge(&mut server);
+        let response = send(
+            &mut server,
+            &allocate(&ID, Some(&nonce), Some(PROTOCOL_UDP)),
+        );
+        assert_eq!(
+            Message::parse(&response).unwrap().message_type(),
+            success(method::ALLOCATE)
+        );
+        (poll, server, nonce)
+    }
+
+    /// Sends `request`; returns the error code, or 0 for success, after
+    /// checking the response is protected with `who`'s key.
+    fn code(server: &mut Server, who: &Client, request: &[u8]) -> u16 {
+        let response = send(server, request);
+        let response = Message::parse(&response).unwrap();
+        assert_eq!(response.verify_integrity(&who.key), Ok(()));
+        match response.message_type().class {
+            Class::SuccessResponse => 0,
+            _ => error_code_of(&response),
+        }
+    }
+
+    fn bob() -> Client {
+        let (username, password) = RestCredentials::new(SECRET).issue("bob", NOW + 3600);
+        let key = long_term_key(username.as_bytes(), REALM.as_bytes(), password.as_bytes());
+        Client { username, key }
+    }
+
+    fn peer_ip(server: &Server, ip: [u8; 4]) -> bool {
+        server
+            .allocation(&tuple())
+            .unwrap()
+            .is_permitted(IpAddr::from(ip), NOW)
+    }
+
+    #[test]
+    fn refresh_extends_and_lifetime_zero_deletes() {
+        let (_poll, mut server, nonce) = with_allocation();
+        let alice = client();
+
+        let response = send(
+            &mut server,
+            &authed(method::REFRESH, &alice, &nonce, |w| {
+                w.add_attribute(LIFETIME, &lifetime(1200)).unwrap();
+            }),
+        );
+        let response = Message::parse(&response).unwrap();
+        assert_eq!(response.message_type(), success(method::REFRESH));
+        assert_eq!(
+            decode_lifetime(response.attribute(LIFETIME).unwrap().value()),
+            Ok(1200)
+        );
+
+        let delete = authed(method::REFRESH, &alice, &nonce, |w| {
+            w.add_attribute(LIFETIME, &lifetime(0)).unwrap();
+        });
+        assert_eq!(code(&mut server, &alice, &delete), 0);
+        assert_eq!(server.allocation_count(), 0);
+        assert_eq!(server.relay_count(), 0);
+        // A retransmitted delete: the allocation is gone.
+        assert_eq!(code(&mut server, &alice, &delete), 437);
+    }
+
+    #[test]
+    fn requests_on_an_allocation_need_the_same_user() {
+        let (_poll, mut server, nonce) = with_allocation();
+        let refresh = authed(method::REFRESH, &bob(), &nonce, |_| {});
+        assert_eq!(code(&mut server, &bob(), &refresh), 441);
+    }
+
+    #[test]
+    fn requests_other_than_allocate_need_an_allocation() {
+        let (_poll, mut server) = server();
+        let nonce = challenge(&mut server);
+        let refresh = authed(method::REFRESH, &client(), &nonce, |_| {});
+        assert_eq!(code(&mut server, &client(), &refresh), 437);
+    }
+
+    #[test]
+    fn create_permission_installs_every_peer() {
+        let (_poll, mut server, nonce) = with_allocation();
+        let alice = client();
+        let request = authed(method::CREATE_PERMISSION, &alice, &nonce, |w| {
+            w.add_xor_address(XOR_PEER_ADDRESS, "198.51.100.2:4000".parse().unwrap())
+                .unwrap();
+            w.add_xor_address(XOR_PEER_ADDRESS, "198.51.100.3:9".parse().unwrap())
+                .unwrap();
+        });
+        assert_eq!(code(&mut server, &alice, &request), 0);
+        assert!(peer_ip(&server, [198, 51, 100, 2]));
+        assert!(peer_ip(&server, [198, 51, 100, 3]));
+        assert!(!peer_ip(&server, [198, 51, 100, 4]));
+    }
+
+    #[test]
+    fn create_permission_rejects_bad_requests() {
+        let (_poll, mut server, nonce) = with_allocation();
+        let alice = client();
+
+        let no_peer = authed(method::CREATE_PERMISSION, &alice, &nonce, |_| {});
+        assert_eq!(code(&mut server, &alice, &no_peer), 400);
+
+        // One private peer refuses the whole request.
+        let private = authed(method::CREATE_PERMISSION, &alice, &nonce, |w| {
+            w.add_xor_address(XOR_PEER_ADDRESS, "198.51.100.2:4000".parse().unwrap())
+                .unwrap();
+            w.add_xor_address(XOR_PEER_ADDRESS, "10.0.0.5:4000".parse().unwrap())
+                .unwrap();
+        });
+        assert_eq!(code(&mut server, &alice, &private), 403);
+        assert!(!peer_ip(&server, [198, 51, 100, 2]));
+
+        let v6 = authed(method::CREATE_PERMISSION, &alice, &nonce, |w| {
+            w.add_xor_address(XOR_PEER_ADDRESS, "[2001:db8::1]:4000".parse().unwrap())
+                .unwrap();
+        });
+        assert_eq!(code(&mut server, &alice, &v6), 443);
+    }
+
+    #[test]
+    fn channel_bind_binds_and_installs_a_permission() {
+        let (_poll, mut server, nonce) = with_allocation();
+        let alice = client();
+        let peer: SocketAddr = "198.51.100.2:4000".parse().unwrap();
+        let channel = turn::ChannelNumber::new(0x4000).unwrap();
+        let bind = |channel_value: [u8; 4], peer: SocketAddr| {
+            authed(method::CHANNEL_BIND, &alice, &nonce, |w| {
+                w.add_attribute(CHANNEL_NUMBER, &channel_value).unwrap();
+                w.add_xor_address(XOR_PEER_ADDRESS, peer).unwrap();
+            })
+        };
+        let channel_bytes = turn::attribute::channel_number(channel);
+
+        assert_eq!(code(&mut server, &alice, &bind(channel_bytes, peer)), 0);
+        let allocation = server.allocation(&tuple()).unwrap();
+        assert_eq!(allocation.channel_peer(channel, NOW), Some(peer));
+        assert!(allocation.is_permitted(peer.ip(), NOW));
+
+        // The same channel to another peer: 400.
+        let other: SocketAddr = "198.51.100.3:4000".parse().unwrap();
+        assert_eq!(code(&mut server, &alice, &bind(channel_bytes, other)), 400);
+        // A channel number outside 0x4000-0x4FFF: 400.
+        assert_eq!(
+            code(&mut server, &alice, &bind([0x3F, 0xFF, 0, 0], other)),
+            400
+        );
+        // A peer on the server's private network: 403.
+        let private: SocketAddr = "192.168.1.1:4000".parse().unwrap();
+        assert_eq!(
+            code(&mut server, &alice, &bind([0x40, 0x01, 0, 0], private)),
+            403
+        );
+    }
+
+    #[test]
+    fn peer_filter_refuses_internal_addresses() {
+        let relay = IpAddr::from([203, 0, 113, 10]);
+        let allowed = |ip: &str| peer_allowed(ip.parse().unwrap(), relay);
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254", // cloud metadata
+            "100.64.0.1",      // carrier-grade NAT
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fd00::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1", // IPv4-mapped loopback
+        ] {
+            assert!(!allowed(ip), "{ip} should be refused");
+        }
+        for ip in [
+            "8.8.8.8",
+            "198.51.100.2",
+            "100.128.0.1",
+            "2001:4860::8888",
+            "203.0.113.10",
+        ] {
+            assert!(allowed(ip), "{ip} should be allowed");
+        }
+        // Our own relay address is allowed even when it is loopback.
+        assert!(peer_allowed(
+            IpAddr::from([127, 0, 0, 1]),
+            IpAddr::from([127, 0, 0, 1])
+        ));
     }
 }
