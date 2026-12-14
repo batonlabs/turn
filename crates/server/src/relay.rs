@@ -30,7 +30,8 @@ pub struct Relays {
     /// The address relayed transport addresses are bound on.
     ip: IpAddr,
     registry: Registry,
-    slots: Vec<Option<UdpSocket>>,
+    /// Each open socket with the relayed address it is bound to.
+    slots: Vec<Option<(UdpSocket, SocketAddr)>>,
     /// Empty slots, reused before the `Vec` grows.
     free: Vec<usize>,
     /// Relayed address to slot, to close a socket when its allocation ends.
@@ -71,9 +72,9 @@ impl Relays {
             self.registry
                 .register(&mut socket, Token(slot + 1), Interest::READABLE)?;
             if slot == self.slots.len() {
-                self.slots.push(Some(socket));
+                self.slots.push(Some((socket, addr)));
             } else {
-                self.slots[slot] = Some(socket);
+                self.slots[slot] = Some((socket, addr));
             }
             self.by_addr.insert(addr, slot);
             return Ok(addr);
@@ -89,11 +90,35 @@ impl Relays {
         let Some(slot) = self.by_addr.remove(&addr) else {
             return;
         };
-        if let Some(mut socket) = self.slots[slot].take() {
+        if let Some((mut socket, _)) = self.slots[slot].take() {
             // Deregistering can only fail if the socket was never
             // registered; closing it below is what matters.
             let _ = self.registry.deregister(&mut socket);
             self.free.push(slot);
+        }
+    }
+
+    /// The socket in `slot` (its event token minus one) and the relayed
+    /// address it is bound to.
+    pub fn get(&self, slot: usize) -> Option<(&UdpSocket, SocketAddr)> {
+        let (socket, addr) = self.slots.get(slot)?.as_ref()?;
+        Some((socket, *addr))
+    }
+
+    /// Sends `data` to `peer` from the relay socket bound to `relayed`.
+    ///
+    /// Errors are logged and the datagram dropped, as UDP allows. A full
+    /// send buffer (`WouldBlock`) is dropped silently: under load that is
+    /// expected, and logging each one would make it worse.
+    pub fn send_to(&self, relayed: SocketAddr, data: &[u8], peer: SocketAddr) {
+        let Some((socket, _)) = self.by_addr.get(&relayed).and_then(|&slot| self.get(slot)) else {
+            return;
+        };
+        match socket.send_to(data, peer) {
+            Err(err) if err.kind() != io::ErrorKind::WouldBlock => {
+                eprintln!("relay {relayed} to {peer} failed: {err}");
+            }
+            _ => {}
         }
     }
 

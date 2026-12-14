@@ -1,8 +1,10 @@
 //! Request handling: turns one request from a client into one response.
 //!
 //! The protocol decisions live in the `stun` and `turn` crates; this
-//! module wires them together. Its only I/O is opening and closing
-//! relay sockets through [`Relays`].
+//! module wires them together. Its only I/O goes through [`Relays`]:
+//! opening and closing relay sockets, and moving data between them and
+//! peers. Sending to clients is left to the caller, which owns the
+//! listening socket.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -16,7 +18,10 @@ use turn::attribute::{
     XOR_PEER_ADDRESS, XOR_RELAYED_ADDRESS, decode_channel_number, decode_lifetime,
     decode_requested_transport, lifetime,
 };
-use turn::{AllocationError, Allocations, FiveTuple, Lifetimes, Refreshed, error_code, method};
+use turn::{
+    AllocationError, Allocations, CHANNEL_DATA_HEADER_LEN, ChannelData, FiveTuple, Lifetimes,
+    Refreshed, channel_data_header, error_code, method,
+};
 
 use crate::relay::Relays;
 
@@ -104,13 +109,17 @@ impl Server {
         // Not STUN, or malformed: drop silently. Replying to garbage would
         // let anyone use us to send packets at a spoofed address.
         let request = Message::parse(datagram).ok()?;
-        if request.message_type().class != Class::Request {
-            return None;
-        }
         // FINGERPRINT is optional, but if present it must be correct.
         if request.attribute(AttributeType::FINGERPRINT).is_some()
             && request.verify_fingerprint().is_err()
         {
+            return None;
+        }
+        if request.message_type() == MessageType::new(method::SEND, Class::Indication) {
+            self.send_indication(&request, &tuple, now);
+            return None;
+        }
+        if request.message_type().class != Class::Request {
             return None;
         }
 
@@ -124,11 +133,113 @@ impl Server {
         }
     }
 
+    /// Relays a ChannelData frame from the client to the peer bound to
+    /// its channel (RFC 8656, section 12.6).
+    ///
+    /// Dropped silently if the frame is malformed, the 5-tuple has no
+    /// allocation, or the channel is not bound. Receiving ChannelData
+    /// does not refresh the binding.
+    pub fn channel_data(&self, datagram: &[u8], tuple: &FiveTuple, now: u64) {
+        let Ok(frame) = ChannelData::parse(datagram) else {
+            return;
+        };
+        let Some(allocation) = self.allocations.get(tuple) else {
+            return;
+        };
+        if let Some(peer) = allocation.channel_peer(frame.channel(), now) {
+            self.relays
+                .send_to(allocation.relayed(), frame.data(), peer);
+        }
+    }
+
+    /// Reads every datagram waiting on relay socket `slot` (its event
+    /// token minus one) and passes each to `deliver`, framed for the
+    /// client, with the 5-tuple to send it on (RFC 8656, sections 11.3
+    /// and 12.7).
+    ///
+    /// Datagrams from IPs without a permission are dropped. A peer with
+    /// a channel gets ChannelData, anyone else a Data indication.
+    /// `buf` receives datagrams and `out` holds Data indications.
+    pub fn relay_readable(
+        &self,
+        slot: usize,
+        now: u64,
+        buf: &mut [u8],
+        out: &mut [u8],
+        mut deliver: impl FnMut(&[u8], &FiveTuple),
+    ) {
+        let Some((socket, relayed)) = self.relays.get(slot) else {
+            return;
+        };
+        // Looked up once per wakeup, not once per datagram.
+        let owner = self.allocations.by_relayed(relayed);
+        loop {
+            // Leave room in front for a ChannelData header, so the data
+            // never has to be copied.
+            let (len, peer) = match socket.recv_from(&mut buf[CHANNEL_DATA_HEADER_LEN..]) {
+                Ok(received) => received,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(_) => continue,
+            };
+            // Keep draining even without an owner: readiness is
+            // edge-triggered, and the socket is about to be closed anyway.
+            let Some((tuple, allocation)) = owner else {
+                continue;
+            };
+            if !allocation.is_permitted(peer.ip(), now) {
+                continue; // RFC 8656, section 9: silently discard
+            }
+            let data = CHANNEL_DATA_HEADER_LEN..CHANNEL_DATA_HEADER_LEN + len;
+            if let Some(channel) = allocation.peer_channel(peer, now) {
+                // `buf` is far below 64 KiB, so the length fits in 16 bits.
+                let length = u16::try_from(len).unwrap_or(u16::MAX);
+                buf[..CHANNEL_DATA_HEADER_LEN]
+                    .copy_from_slice(&channel_data_header(channel, length));
+                deliver(&buf[..data.end], tuple);
+            } else if let Some(indication) = data_indication(out, peer, &buf[data]) {
+                deliver(indication, tuple);
+            }
+        }
+    }
+
     /// Deletes allocations that expired at `now` and closes their relay
     /// sockets. Call it about once a second.
     pub fn expire(&mut self, now: u64) {
         for (_, allocation) in self.allocations.expire(now) {
             self.relays.close(allocation.relayed());
+        }
+    }
+
+    /// Relays the data in a Send indication to its peer (RFC 8656,
+    /// section 11.2).
+    ///
+    /// Indications get no response, so every failure is a silent drop:
+    /// unknown comprehension-required attributes, no allocation, missing
+    /// or malformed XOR-PEER-ADDRESS or DATA, or no permission for the
+    /// peer's IP. Like ChannelData, it is not authenticated: the 5-tuple
+    /// ties it to an allocation that was.
+    fn send_indication(&self, request: &Message<'_>, tuple: &FiveTuple, now: u64) {
+        if request
+            .unknown_attributes(KNOWN_ATTRIBUTES)
+            .next()
+            .is_some()
+        {
+            return;
+        }
+        let Some(allocation) = self.allocations.get(tuple) else {
+            return;
+        };
+        let (Some(peer), Some(data)) =
+            (request.attribute(XOR_PEER_ADDRESS), request.attribute(DATA))
+        else {
+            return;
+        };
+        let Ok(peer) = decode_xor_address(peer.value(), request.transaction_id()) else {
+            return;
+        };
+        if allocation.is_permitted(peer.ip(), now) {
+            self.relays
+                .send_to(allocation.relayed(), data.value(), peer);
         }
     }
 
@@ -478,6 +589,22 @@ fn binding<'out>(
     reply(out, success(Method::BINDING), id, None, |w| {
         w.add_xor_address(AttributeType::XOR_MAPPED_ADDRESS, client)
     })
+}
+
+/// A Data indication carrying `data` from `peer` (RFC 8656, section
+/// 11.3), written into `out`.
+///
+/// Indications need a random transaction ID like any STUN message.
+/// No SOFTWARE or FINGERPRINT: this is the data path, and every byte
+/// counts.
+fn data_indication<'out>(out: &'out mut [u8], peer: SocketAddr, data: &[u8]) -> Option<&'out [u8]> {
+    let mut id = [0u8; TRANSACTION_ID_LEN];
+    getrandom::fill(&mut id).ok()?;
+    let mut writer =
+        MessageWriter::new(out, MessageType::new(method::DATA, Class::Indication), &id).ok()?;
+    writer.add_xor_address(XOR_PEER_ADDRESS, peer).ok()?;
+    writer.add_attribute(DATA, data).ok()?;
+    Some(writer.finish())
 }
 
 /// The Allocate success response: where the relay is, where the client
@@ -1010,5 +1137,148 @@ mod tests {
             IpAddr::from([127, 0, 0, 1]),
             IpAddr::from([127, 0, 0, 1])
         ));
+    }
+
+    /// A peer: a plain UDP socket on loopback, the test relay address.
+    fn peer() -> std::net::UdpSocket {
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        peer
+    }
+
+    fn relayed_of(server: &Server) -> SocketAddr {
+        server.allocation(&tuple()).unwrap().relayed()
+    }
+
+    fn permit(server: &mut Server, nonce: &[u8], peer: SocketAddr) {
+        let request = authed(method::CREATE_PERMISSION, &client(), nonce, |w| {
+            w.add_xor_address(XOR_PEER_ADDRESS, peer).unwrap();
+        });
+        assert_eq!(code(server, &client(), &request), 0);
+    }
+
+    fn bind_channel(server: &mut Server, nonce: &[u8], channel: u16, peer: SocketAddr) {
+        let request = authed(method::CHANNEL_BIND, &client(), nonce, |w| {
+            w.add_attribute(
+                CHANNEL_NUMBER,
+                &turn::attribute::channel_number(turn::ChannelNumber::new(channel).unwrap()),
+            )
+            .unwrap();
+            w.add_xor_address(XOR_PEER_ADDRESS, peer).unwrap();
+        });
+        assert_eq!(code(server, &client(), &request), 0);
+    }
+
+    fn send_indication(peer: SocketAddr, data: &[u8]) -> Vec<u8> {
+        let mut buf = [0u8; MAX];
+        let mut w = MessageWriter::new(
+            &mut buf,
+            MessageType::new(method::SEND, Class::Indication),
+            &[6; 12],
+        )
+        .unwrap();
+        w.add_xor_address(XOR_PEER_ADDRESS, peer).unwrap();
+        w.add_attribute(DATA, data).unwrap();
+        w.finish().to_vec()
+    }
+
+    /// Waits for the relay socket to become readable, then returns what
+    /// the server would send to clients, with the 5-tuple for each.
+    fn from_peers(poll: &mut Poll, server: &Server) -> Vec<(Vec<u8>, FiveTuple)> {
+        let mut events = mio::Events::with_capacity(8);
+        poll.poll(&mut events, Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let (mut buf, mut out) = ([0u8; MAX], [0u8; MAX]);
+        let mut delivered = Vec::new();
+        server.relay_readable(0, NOW, &mut buf, &mut out, |packet, tuple| {
+            delivered.push((packet.to_vec(), *tuple));
+        });
+        delivered
+    }
+
+    #[test]
+    fn send_indication_reaches_only_a_permitted_peer() {
+        let (_poll, mut server, nonce) = with_allocation();
+        let peer = peer();
+        let peer_addr = peer.local_addr().unwrap();
+        let mut out = [0u8; MAX];
+
+        // No permission yet: dropped.
+        assert!(
+            server
+                .handle(&send_indication(peer_addr, b"no"), tuple(), NOW, &mut out)
+                .is_none()
+        );
+        permit(&mut server, &nonce, peer_addr);
+        assert!(
+            server
+                .handle(&send_indication(peer_addr, b"yes"), tuple(), NOW, &mut out)
+                .is_none()
+        );
+
+        let mut buf = [0u8; 64];
+        let (len, from) = peer.recv_from(&mut buf).unwrap();
+        // Only the second arrived, and from the relayed address.
+        assert_eq!(&buf[..len], b"yes");
+        assert_eq!(from, relayed_of(&server));
+    }
+
+    #[test]
+    fn peer_data_reaches_the_client_as_a_data_indication_then_channel_data() {
+        let (mut poll, mut server, nonce) = with_allocation();
+        let peer = peer();
+        let peer_addr = peer.local_addr().unwrap();
+        let relayed = relayed_of(&server);
+        permit(&mut server, &nonce, peer_addr);
+
+        peer.send_to(b"hi", relayed).unwrap();
+        let delivered = from_peers(&mut poll, &server);
+        assert_eq!(delivered.len(), 1);
+        let (packet, to) = &delivered[0];
+        assert_eq!(to, &tuple());
+        let indication = Message::parse(packet).unwrap();
+        assert_eq!(
+            indication.message_type(),
+            MessageType::new(method::DATA, Class::Indication)
+        );
+        let from = indication.attribute(XOR_PEER_ADDRESS).unwrap();
+        assert_eq!(
+            decode_xor_address(from.value(), indication.transaction_id()),
+            Ok(peer_addr)
+        );
+        assert_eq!(indication.attribute(DATA).unwrap().value(), b"hi");
+
+        // With a channel bound, the same peer's data comes as ChannelData.
+        bind_channel(&mut server, &nonce, 0x4000, peer_addr);
+        peer.send_to(b"yo", relayed).unwrap();
+        let delivered = from_peers(&mut poll, &server);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, [0x40, 0x00, 0x00, 0x02, b'y', b'o']);
+    }
+
+    #[test]
+    fn peer_data_without_a_permission_is_dropped() {
+        let (mut poll, server, _nonce) = with_allocation();
+        let peer = peer();
+        peer.send_to(b"knock knock", relayed_of(&server)).unwrap();
+        assert!(from_peers(&mut poll, &server).is_empty());
+    }
+
+    #[test]
+    fn channel_data_from_the_client_reaches_the_bound_peer() {
+        let (_poll, mut server, nonce) = with_allocation();
+        let peer = peer();
+        let peer_addr = peer.local_addr().unwrap();
+        bind_channel(&mut server, &nonce, 0x4000, peer_addr);
+
+        // An unbound channel is dropped; the bound one goes through.
+        server.channel_data(&[0x40, 0x01, 0x00, 0x02, b'n', b'o'], &tuple(), NOW);
+        server.channel_data(&[0x40, 0x00, 0x00, 0x03, b'a', b'b', b'c'], &tuple(), NOW);
+
+        let mut buf = [0u8; 64];
+        let (len, from) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"abc");
+        assert_eq!(from, relayed_of(&server));
     }
 }

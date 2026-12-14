@@ -10,7 +10,7 @@ Work in progress. Nothing here is ready to use yet. See [VISION.md](VISION.md) f
 |---|---|
 | [`crates/stun`](crates/stun) | STUN messages (RFC 8489): parsing and encoding, no I/O |
 | [`crates/turn`](crates/turn) | TURN (RFC 8656): methods, attributes, error codes, built on `stun`. No I/O |
-| [`crates/server`](crates/server) | The server binary, `turn-server`: STUN Binding, TURN Allocate. Relaying comes next |
+| [`crates/server`](crates/server) | The server binary, `turn-server`: STUN Binding and TURN relaying over UDP |
 
 ## Running
 

@@ -1,7 +1,7 @@
 //! The batonlabs TURN server.
 //!
-//! Answers STUN Binding requests, and TURN Allocate requests
-//! authenticated with TURN REST credentials. Relaying data comes next.
+//! Answers STUN Binding requests and relays data for TURN clients over
+//! UDP, authenticated with TURN REST credentials.
 //!
 //! ```text
 //! TURN_SECRET=... turn-server [--listen ADDR] [--relay-ip IP] [--realm REALM]
@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token};
-use turn::{FiveTuple, Lifetimes, Transport};
+use turn::{FiveTuple, Lifetimes, Transport, is_channel_data};
 
 use crate::relay::Relays;
 use crate::server::{Config, Server};
@@ -81,16 +81,27 @@ fn main() -> io::Result<()> {
         }
         let now = unix_now();
         for event in &events {
-            // Relay sockets are registered, but relaying is the next step.
-            if event.token() == LISTENER {
-                drain(
+            match event.token() {
+                LISTENER => drain(
                     &socket,
                     local,
                     &mut server,
                     now,
                     &mut request,
                     &mut response,
-                );
+                ),
+                // A relay socket: data from a peer, for one of our clients.
+                Token(token) => {
+                    server.relay_readable(
+                        token - 1,
+                        now,
+                        &mut request,
+                        &mut response,
+                        |packet, tuple| {
+                            send(&socket, packet, tuple.client);
+                        },
+                    );
+                }
             }
         }
         if now != last_expire {
@@ -127,14 +138,27 @@ fn drain(
             server: local,
             transport: Transport::Udp,
         };
+        let datagram = &request[..len];
 
-        // A non-blocking send can fail with WouldBlock if the send buffer
-        // is full. The reply is dropped; over UDP the client retransmits.
-        if let Some(reply) = server.handle(&request[..len], tuple, now, response)
-            && let Err(err) = socket.send_to(reply, from)
-        {
-            eprintln!("send to {from} failed: {err}");
+        // The first byte tells ChannelData (64 to 79) from STUN (0 to 3).
+        if datagram.first().copied().is_some_and(is_channel_data) {
+            server.channel_data(datagram, &tuple, now);
+        } else if let Some(reply) = server.handle(datagram, tuple, now, response) {
+            send(socket, reply, from);
         }
+    }
+}
+
+/// Sends a datagram to a client.
+///
+/// A non-blocking send fails with `WouldBlock` when the send buffer is
+/// full. The datagram is dropped, as UDP allows: a STUN client
+/// retransmits, and media copes with loss. That case is not logged, as
+/// it happens under load and logging would add to it.
+fn send(socket: &UdpSocket, packet: &[u8], to: SocketAddr) {
+    match socket.send_to(packet, to) {
+        Err(err) if err.kind() != ErrorKind::WouldBlock => eprintln!("send to {to} failed: {err}"),
+        _ => {}
     }
 }
 
