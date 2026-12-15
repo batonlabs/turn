@@ -23,7 +23,7 @@ use turn::{
     Refreshed, channel_data_header, error_code, method,
 };
 
-use crate::batch::RecvBatch;
+use crate::batch::{BATCH, RecvBatch};
 use crate::relay::Relays;
 use crate::stats::Stats;
 
@@ -172,61 +172,61 @@ impl Server {
         self.relays.flush();
     }
 
-    /// Reads every datagram waiting on relay socket `slot` (its event
-    /// token minus one) and passes each to `deliver`, framed for the
-    /// client, with the 5-tuple to send it on (RFC 8656, sections 11.3
-    /// and 12.7).
+    /// Gives relay socket `slot` (its event token minus one) one turn:
+    /// reads one batch of datagrams from peers and passes each to
+    /// `deliver`, framed for the client, with the 5-tuple to send it on
+    /// (RFC 8656, sections 11.3 and 12.7).
     ///
     /// Datagrams from IPs without a permission are dropped. A peer with
     /// a channel gets ChannelData, anyone else a Data indication.
     /// `batch` receives datagrams and `out` holds Data indications.
-    pub fn relay_readable(
+    ///
+    /// Returns whether more datagrams may be waiting: true when the batch
+    /// came back full. Then the socket needs another turn, since the OS
+    /// will not report it readable again until new data arrives.
+    pub fn relay_turn(
         &mut self,
         slot: usize,
         now: u64,
         batch: &mut RecvBatch,
         out: &mut [u8],
         mut deliver: impl FnMut(&[u8], &FiveTuple),
-    ) {
+    ) -> bool {
         let Some((socket, relayed)) = self.relays.get(slot) else {
-            return;
+            return false; // closed since it was queued
         };
-        // Looked up once per wakeup, not once per datagram.
-        let owner = self.allocations.by_relayed(relayed);
-        loop {
-            let count = match batch.recv(socket) {
-                Ok(0) => return,
-                Ok(count) => count,
-                Err(_) => continue,
-            };
-            self.stats.from_peers += count as u64;
-            // Keep draining even without an owner: readiness is
-            // edge-triggered, and the socket is about to be closed anyway.
-            let Some((tuple, allocation)) = owner else {
-                self.stats.no_allocation += count as u64;
-                continue;
-            };
-            for i in 0..count {
-                // Each datagram sits after room for a ChannelData header,
-                // so the data never has to be copied to frame it.
-                let (buf, len, peer) = batch.get_mut(i);
-                if !allocation.is_permitted(peer.ip(), now) {
-                    self.stats.no_permission += 1;
-                    continue; // RFC 8656, section 9: silently discard
-                }
-                if let Some(channel) = allocation.peer_channel(peer, now) {
-                    // Datagrams are far below 64 KiB, so this fits in 16 bits.
-                    let length = u16::try_from(len).unwrap_or(u16::MAX);
-                    buf[..CHANNEL_DATA_HEADER_LEN]
-                        .copy_from_slice(&channel_data_header(channel, length));
-                    deliver(buf, tuple);
-                } else if let Some(indication) =
-                    data_indication(out, peer, &buf[CHANNEL_DATA_HEADER_LEN..])
-                {
-                    deliver(indication, tuple);
-                }
+        // A failed read may have left data behind: try again next pass.
+        let Ok(count) = batch.recv(socket) else {
+            return true;
+        };
+        let more = count == BATCH;
+        self.stats.from_peers += count as u64;
+        let Some((tuple, allocation)) = self.allocations.by_relayed(relayed) else {
+            // Its allocation is gone and the socket about to close.
+            self.stats.no_allocation += count as u64;
+            return more;
+        };
+        for i in 0..count {
+            // Each datagram sits after room for a ChannelData header, so
+            // the data never has to be copied to frame it.
+            let (buf, len, peer) = batch.get_mut(i);
+            if !allocation.is_permitted(peer.ip(), now) {
+                self.stats.no_permission += 1;
+                continue; // RFC 8656, section 9: silently discard
+            }
+            if let Some(channel) = allocation.peer_channel(peer, now) {
+                // Datagrams are far below 64 KiB, so this fits in 16 bits.
+                let length = u16::try_from(len).unwrap_or(u16::MAX);
+                buf[..CHANNEL_DATA_HEADER_LEN]
+                    .copy_from_slice(&channel_data_header(channel, length));
+                deliver(buf, tuple);
+            } else if let Some(indication) =
+                data_indication(out, peer, &buf[CHANNEL_DATA_HEADER_LEN..])
+            {
+                deliver(indication, tuple);
             }
         }
+        more
     }
 
     /// Deletes allocations that expired at `now` and closes their relay
@@ -1234,7 +1234,7 @@ mod tests {
             .unwrap();
         let (mut batch, mut out) = (RecvBatch::new(), [0u8; MAX]);
         let mut delivered = Vec::new();
-        server.relay_readable(0, NOW, &mut batch, &mut out, |packet, tuple| {
+        server.relay_turn(0, NOW, &mut batch, &mut out, |packet, tuple| {
             delivered.push((packet.to_vec(), *tuple));
         });
         delivered
