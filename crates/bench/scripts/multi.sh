@@ -19,6 +19,11 @@ BIN_DIR=${BIN_DIR:-target/release}
 LISTEN=127.0.0.1:3478
 # The TURN REST shared secret the load generator uses.
 SECRET=${SECRET:-bench-secret}
+# Cores for the server and for the load generator, and extra flags for
+# Baton's server, such as --threads 4.
+SERVER_CORES=${SERVER_CORES:-0}
+LOAD_CORES=${LOAD_CORES:-2-9}
+SERVER_ARGS=${SERVER_ARGS:-}
 stop_servers() {
   pkill -f "listen $LISTEN" 2>/dev/null || true
   [ -n "$SERVER_CMD" ] && pkill -f "$SERVER_CMD" 2>/dev/null || true
@@ -27,9 +32,9 @@ stop_servers() {
 # Starts the server under test on core 0, with extra flags for ours.
 start_server() {
   if [ -n "$SERVER_CMD" ]; then
-    taskset -c 0 sh -c "exec $SERVER_CMD" >/dev/null 2>&1 &
+    taskset -c $SERVER_CORES sh -c "exec $SERVER_CMD" >/dev/null 2>&1 &
   else
-    TURN_SECRET="$SECRET" taskset -c 0 "$SERVER_BIN" --listen $LISTEN "$@" &
+    TURN_SECRET="$SECRET" taskset -c $SERVER_CORES "$SERVER_BIN" --listen $LISTEN $SERVER_ARGS "$@" &
   fi
   PID=$!; sleep 0.5
 }
@@ -40,7 +45,7 @@ for rate in "$@"; do
   : > /tmp/bench-server.log
   start_server --stats 2>/tmp/bench-server.log
   HZ=$(getconf CLK_TCK)
-  taskset -c 2-9 "$BIN_DIR/multi" $LISTEN "$SECRET" $DIR $COUNT $rate $SIZE 8 2>/tmp/bench-multi.err >/tmp/bench-multi.out &
+  taskset -c $LOAD_CORES "$BIN_DIR/multi" $LISTEN "$SECRET" $DIR $COUNT $rate $SIZE 8 2>/tmp/bench-multi.err >/tmp/bench-multi.out &
   BENCH=$!
   while ! grep -q ready /tmp/bench-multi.err 2>/dev/null; do sleep 0.1; done
   sleep 3; a=$(awk '{print $14+$15}' /proc/$PID/stat); sleep 5; b=$(awk '{print $14+$15}' /proc/$PID/stat)
