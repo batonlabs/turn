@@ -14,6 +14,8 @@ use std::net::SocketAddr;
 
 use mio::net::UdpSocket;
 
+use crate::stats::Sent;
+
 /// Most datagrams moved per system call.
 pub const BATCH: usize = 32;
 
@@ -165,21 +167,29 @@ impl SendBatch {
     /// Sends every waiting datagram from `socket` and empties the batch.
     ///
     /// A full send buffer (`WouldBlock`) drops what is left, as UDP
-    /// allows, without logging; other errors are logged.
-    pub fn flush(&mut self, socket: &UdpSocket) {
+    /// allows, without logging; other errors are logged. Returns how
+    /// many went and how many were dropped, and why.
+    pub fn flush(&mut self, socket: &UdpSocket) -> Sent {
         let mut sent = 0;
+        let mut outcome = Sent::default();
         while sent < self.count {
             match self.send_from(socket, sent) {
                 Ok(n) => sent += n.max(1),
                 Err(err) => {
-                    if err.kind() != io::ErrorKind::WouldBlock {
+                    let dropped = (self.count - sent) as u64;
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        outcome.full = dropped;
+                    } else {
                         eprintln!("send to {} failed: {err}", self.dests[sent]);
+                        outcome.failed = dropped;
                     }
                     break;
                 }
             }
         }
+        outcome.ok = sent as u64;
         self.count = 0;
+        outcome
     }
 
     /// Sends datagrams from index `start` on; returns how many went.

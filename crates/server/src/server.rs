@@ -25,6 +25,7 @@ use turn::{
 
 use crate::batch::RecvBatch;
 use crate::relay::Relays;
+use crate::stats::Stats;
 
 /// Sent in the SOFTWARE attribute of every response.
 const SOFTWARE: &[u8] = concat!("batonlabs-turn ", env!("CARGO_PKG_VERSION")).as_bytes();
@@ -82,6 +83,7 @@ pub struct Server {
     rest: RestCredentials,
     allocations: Allocations,
     relays: Relays,
+    stats: Stats,
 }
 
 impl Server {
@@ -95,6 +97,7 @@ impl Server {
             rest: RestCredentials::new(&config.secret),
             allocations: Allocations::new(config.lifetimes),
             relays,
+            stats: Stats::default(),
         }
     }
 
@@ -107,9 +110,13 @@ impl Server {
         now: u64,
         out: &'out mut [u8],
     ) -> Option<&'out [u8]> {
+        self.stats.from_clients += 1;
         // Not STUN, or malformed: drop silently. Replying to garbage would
         // let anyone use us to send packets at a spoofed address.
-        let request = Message::parse(datagram).ok()?;
+        let Ok(request) = Message::parse(datagram) else {
+            self.stats.malformed += 1;
+            return None;
+        };
         // FINGERPRINT is optional, but if present it must be correct.
         if request.attribute(AttributeType::FINGERPRINT).is_some()
             && request.verify_fingerprint().is_err()
@@ -124,6 +131,7 @@ impl Server {
             return None;
         }
 
+        self.stats.requests += 1;
         match request.message_type().method {
             Method::BINDING => binding(&request, tuple.client, out),
             method::ALLOCATE
@@ -141,15 +149,20 @@ impl Server {
     /// allocation, or the channel is not bound. Receiving ChannelData
     /// does not refresh the binding.
     pub fn channel_data(&mut self, datagram: &[u8], tuple: &FiveTuple, now: u64) {
+        self.stats.from_clients += 1;
         let Ok(frame) = ChannelData::parse(datagram) else {
+            self.stats.malformed += 1;
             return;
         };
         let Some(allocation) = self.allocations.get(tuple) else {
+            self.stats.no_allocation += 1;
             return;
         };
         if let Some(peer) = allocation.channel_peer(frame.channel(), now) {
             let relayed = allocation.relayed();
             self.relays.queue(relayed, frame.data(), peer);
+        } else {
+            self.stats.no_channel += 1;
         }
     }
 
@@ -168,7 +181,7 @@ impl Server {
     /// a channel gets ChannelData, anyone else a Data indication.
     /// `batch` receives datagrams and `out` holds Data indications.
     pub fn relay_readable(
-        &self,
+        &mut self,
         slot: usize,
         now: u64,
         batch: &mut RecvBatch,
@@ -186,9 +199,11 @@ impl Server {
                 Ok(count) => count,
                 Err(_) => continue,
             };
+            self.stats.from_peers += count as u64;
             // Keep draining even without an owner: readiness is
             // edge-triggered, and the socket is about to be closed anyway.
             let Some((tuple, allocation)) = owner else {
+                self.stats.no_allocation += count as u64;
                 continue;
             };
             for i in 0..count {
@@ -196,6 +211,7 @@ impl Server {
                 // so the data never has to be copied to frame it.
                 let (buf, len, peer) = batch.get_mut(i);
                 if !allocation.is_permitted(peer.ip(), now) {
+                    self.stats.no_permission += 1;
                     continue; // RFC 8656, section 9: silently discard
                 }
                 if let Some(channel) = allocation.peer_channel(peer, now) {
@@ -238,19 +254,24 @@ impl Server {
             return;
         }
         let Some(allocation) = self.allocations.get(tuple) else {
+            self.stats.no_allocation += 1;
             return;
         };
         let (Some(peer), Some(data)) =
             (request.attribute(XOR_PEER_ADDRESS), request.attribute(DATA))
         else {
+            self.stats.malformed += 1;
             return;
         };
         let Ok(peer) = decode_xor_address(peer.value(), request.transaction_id()) else {
+            self.stats.malformed += 1;
             return;
         };
         if allocation.is_permitted(peer.ip(), now) {
             let relayed = allocation.relayed();
             self.relays.queue(relayed, data.value(), peer);
+        } else {
+            self.stats.no_permission += 1;
         }
     }
 
@@ -469,8 +490,19 @@ impl Server {
         self.allocations.get(tuple)
     }
 
+    /// Records what a flush of datagrams to clients did.
+    pub fn sent_to_clients(&mut self, sent: crate::stats::Sent) {
+        self.stats.add_sent(sent, false);
+    }
+
+    /// Every counter so far, including datagrams sent to peers.
+    pub fn stats(&self) -> Stats {
+        let mut stats = self.stats;
+        stats.add_sent(self.relays.sent(), true);
+        stats
+    }
+
     /// How many allocations exist.
-    #[cfg(test)]
     pub fn allocation_count(&self) -> usize {
         self.allocations.len()
     }
@@ -1196,7 +1228,7 @@ mod tests {
 
     /// Waits for the relay socket to become readable, then returns what
     /// the server would send to clients, with the 5-tuple for each.
-    fn from_peers(poll: &mut Poll, server: &Server) -> Vec<(Vec<u8>, FiveTuple)> {
+    fn from_peers(poll: &mut Poll, server: &mut Server) -> Vec<(Vec<u8>, FiveTuple)> {
         let mut events = mio::Events::with_capacity(8);
         poll.poll(&mut events, Some(std::time::Duration::from_secs(2)))
             .unwrap();
@@ -1235,6 +1267,8 @@ mod tests {
         // Only the second arrived, and from the relayed address.
         assert_eq!(&buf[..len], b"yes");
         assert_eq!(from, relayed_of(&server));
+        let stats = server.stats();
+        assert_eq!((stats.no_permission, stats.to_peers), (1, 1));
     }
 
     #[test]
@@ -1246,7 +1280,7 @@ mod tests {
         permit(&mut server, &nonce, peer_addr);
 
         peer.send_to(b"hi", relayed).unwrap();
-        let delivered = from_peers(&mut poll, &server);
+        let delivered = from_peers(&mut poll, &mut server);
         assert_eq!(delivered.len(), 1);
         let (packet, to) = &delivered[0];
         assert_eq!(to, &tuple());
@@ -1265,17 +1299,22 @@ mod tests {
         // With a channel bound, the same peer's data comes as ChannelData.
         bind_channel(&mut server, &nonce, 0x4000, peer_addr);
         peer.send_to(b"yo", relayed).unwrap();
-        let delivered = from_peers(&mut poll, &server);
+        let delivered = from_peers(&mut poll, &mut server);
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].0, [0x40, 0x00, 0x00, 0x02, b'y', b'o']);
     }
 
     #[test]
     fn peer_data_without_a_permission_is_dropped() {
-        let (mut poll, server, _nonce) = with_allocation();
+        let (mut poll, mut server, _nonce) = with_allocation();
         let peer = peer();
         peer.send_to(b"knock knock", relayed_of(&server)).unwrap();
-        assert!(from_peers(&mut poll, &server).is_empty());
+        assert!(from_peers(&mut poll, &mut server).is_empty());
+        let stats = server.stats();
+        assert_eq!(
+            (stats.from_peers, stats.no_permission, stats.to_clients),
+            (1, 1, 0)
+        );
     }
 
     #[test]
@@ -1295,5 +1334,8 @@ mod tests {
         let (len, from) = peer.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..len], b"abc");
         assert_eq!(from, relayed_of(&server));
+        let stats = server.stats();
+        assert_eq!(stats.no_channel, 1);
+        assert_eq!(stats.to_peers, 1);
     }
 }

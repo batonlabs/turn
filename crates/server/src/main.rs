@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! TURN_SECRET=... turn-server [--listen ADDR] [--relay-ip IP] [--realm REALM]
-//!                              [--listener-buffer SIZE] [--relay-buffer SIZE]
+//!                              [--listener-buffer SIZE] [--relay-buffer SIZE] [--stats]
 //! ```
 //!
 //! The shared secret is read from the environment, not the command
@@ -19,6 +19,7 @@ mod batch;
 mod buffer;
 mod relay;
 mod server;
+mod stats;
 
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
@@ -62,6 +63,8 @@ struct Options {
     listen: SocketAddr,
     listener_buffer: usize,
     relay_buffer: usize,
+    /// Print counters once a second.
+    stats: bool,
     config: Config,
 }
 
@@ -70,6 +73,7 @@ fn main() -> io::Result<()> {
         listen,
         listener_buffer,
         relay_buffer,
+        stats,
         config,
     } = parse_args()?;
 
@@ -108,6 +112,8 @@ fn main() -> io::Result<()> {
     // Single responses: STUN replies and Data indications.
     let mut response = [0u8; MAX_DATAGRAM];
     let mut last_expire = 0;
+    let mut last_stats = server.stats();
+    let mut last_stats_at = unix_now();
     loop {
         // Sleep until a socket is readable, or a tick passes.
         if let Err(err) = poll.poll(&mut events, Some(TICK)) {
@@ -129,6 +135,7 @@ fn main() -> io::Result<()> {
                 ),
                 // A relay socket: data from a peer, for one of our clients.
                 Token(token) => {
+                    let mut sent = stats::Sent::default();
                     server.relay_readable(
                         token - 1,
                         now,
@@ -136,18 +143,32 @@ fn main() -> io::Result<()> {
                         &mut response,
                         |packet, tuple| {
                             if to_clients.is_full() {
-                                to_clients.flush(&socket);
+                                sent.add(to_clients.flush(&socket));
                             }
                             to_clients.push(packet, tuple.client);
                         },
                     );
-                    to_clients.flush(&socket);
+                    sent.add(to_clients.flush(&socket));
+                    server.sent_to_clients(sent);
                 }
             }
         }
         if now != last_expire {
             server.expire(now);
             last_expire = now;
+            if stats {
+                // Counts cover the time since the last line: normally one
+                // second, more if the loop was busy for longer.
+                let totals = server.stats();
+                eprintln!(
+                    "stats ({} s): allocations {}  {}",
+                    now - last_stats_at,
+                    server.allocation_count(),
+                    totals.since(&last_stats)
+                );
+                last_stats = totals;
+                last_stats_at = now;
+            }
         }
     }
 }
@@ -224,7 +245,12 @@ fn parse_args() -> io::Result<Options> {
         parse_size(value).ok_or_else(|| invalid(format!("{flag}: not a size: {value}")))
     };
     let mut args = std::env::args().skip(1);
+    let mut stats = false;
     while let Some(flag) = args.next() {
+        if flag == "--stats" {
+            stats = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| invalid(format!("{flag} needs a value")))?;
@@ -261,6 +287,7 @@ fn parse_args() -> io::Result<Options> {
         listen,
         listener_buffer,
         relay_buffer,
+        stats,
         config: Config {
             realm,
             secret: secret.into_bytes(),

@@ -15,6 +15,7 @@ use mio::{Interest, Registry, Token};
 
 use crate::batch::SendBatch;
 use crate::buffer::{human, set_buffers};
+use crate::stats::Sent;
 
 /// First port handed out: the start of the dynamic range (RFC 8656,
 /// section 7.2, recommends 49152 to 65535).
@@ -47,6 +48,8 @@ pub struct Relays {
     pending: SendBatch,
     /// The slot whose socket `pending` is for.
     pending_slot: Option<usize>,
+    /// Totals of every flush so far, for the stats.
+    sent: Sent,
 }
 
 impl Relays {
@@ -63,6 +66,7 @@ impl Relays {
             warned: false,
             pending: SendBatch::new(),
             pending_slot: None,
+            sent: Sent::default(),
         }
     }
 
@@ -152,10 +156,15 @@ impl Relays {
     pub fn flush(&mut self) {
         if let Some(slot) = self.pending_slot.take() {
             match self.slots.get(slot).and_then(Option::as_ref) {
-                Some((socket, _)) => self.pending.flush(socket),
+                Some((socket, _)) => self.sent.add(self.pending.flush(socket)),
                 None => self.pending.clear(),
             }
         }
+    }
+
+    /// What every flush to peers so far did with its datagrams.
+    pub fn sent(&self) -> Sent {
+        self.sent
     }
 
     /// How many relay sockets are open.

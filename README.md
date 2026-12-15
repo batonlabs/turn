@@ -30,6 +30,7 @@ TURN_SECRET=change-me cargo run --release -p batonlabs-turn-server -- --relay-ip
 | `--realm` | `batonlabs` | REALM sent in authentication challenges |
 | `--listener-buffer` | `8M` | Receive and send buffer of the listening socket |
 | `--relay-buffer` | `512K` | Receive and send buffer of each relay socket |
+| `--stats` | off | Print counters once a second: datagrams each way, and drops by reason |
 
 For production hosts (kernel limits, file descriptors, checking for drops), see [DEPLOYMENT.md](DEPLOYMENT.md).
 
