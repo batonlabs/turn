@@ -180,7 +180,7 @@ impl Server {
         self.relays.flush();
     }
 
-    /// Gives relay socket `slot` (its event token minus one) one turn:
+    /// Gives relay socket `slot` (see `relay::slot`) one turn:
     /// reads one batch of datagrams from peers and passes each to
     /// `deliver`, framed for the client, with the 5-tuple to send it on
     /// (RFC 8656, sections 11.3 and 12.7).
@@ -235,6 +235,14 @@ impl Server {
             }
         }
         more
+    }
+
+    /// Deletes the allocation of a client that is gone, such as one whose
+    /// TCP connection closed, and closes its relay socket.
+    pub fn close_client(&mut self, tuple: &FiveTuple) {
+        if let Some(allocation) = self.allocations.remove(tuple) {
+            self.relays.close(allocation.relayed());
+        }
     }
 
     /// Deletes allocations that expired at `now` and closes their relay

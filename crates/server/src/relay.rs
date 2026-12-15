@@ -3,7 +3,7 @@
 //!
 //! Sockets live in a slab, a `Vec` of slots reused through a free list,
 //! and each is registered with the event loop under the token
-//! `slot + 1` (token 0 is the listener). So an event leads straight to
+//! [`token`]`(slot)`, so an event leads straight to
 //! its socket without hashing.
 
 use std::collections::HashMap;
@@ -98,7 +98,7 @@ impl Relays {
             }
             let slot = self.free.pop().unwrap_or(self.slots.len());
             self.registry
-                .register(&mut socket, Token(slot + 1), Interest::READABLE)?;
+                .register(&mut socket, token(slot), Interest::READABLE)?;
             if slot == self.slots.len() {
                 self.slots.push(Some((socket, addr)));
             } else {
@@ -127,7 +127,7 @@ impl Relays {
         }
     }
 
-    /// The socket in `slot` (its event token minus one) and the relayed
+    /// The socket in `slot` (see [`slot`]) and the relayed
     /// address it is bound to.
     pub fn get(&self, slot: usize) -> Option<(&UdpSocket, SocketAddr)> {
         let (socket, addr) = self.slots.get(slot)?.as_ref()?;
@@ -174,6 +174,20 @@ impl Relays {
     }
 }
 
+/// The event token of relay socket `slot`.
+///
+/// Tokens are laid out so a run queue indexed by token stays small: 0
+/// and 1 are the UDP and TCP listeners, even tokens from 2 are relay
+/// sockets, odd ones from 3 are TCP connections.
+pub fn token(slot: usize) -> Token {
+    Token(2 + 2 * slot)
+}
+
+/// The relay socket slot behind `token`, if it is a relay socket's.
+pub fn slot(token: Token) -> Option<usize> {
+    (token.0 >= 2 && token.0.is_multiple_of(2)).then(|| (token.0 - 2) / 2)
+}
+
 /// A uniformly random port from 49152 to 65535.
 fn random_port() -> io::Result<u16> {
     let mut bytes = [0u8; 2];
@@ -207,6 +221,19 @@ mod tests {
             assert!(addr.port() >= PORT_MIN);
         }
         assert_eq!(relays.len(), 2);
+    }
+
+    #[test]
+    fn tokens_interleave_with_tcp_connections() {
+        assert_eq!(token(0), Token(2));
+        assert_eq!(token(5), Token(12));
+        assert_eq!(slot(Token(12)), Some(5));
+        // 0 and 1 are the listeners, odd tokens are TCP connections.
+        assert_eq!(slot(Token(0)), None);
+        assert_eq!(slot(Token(1)), None);
+        assert_eq!(slot(Token(7)), None);
+        assert_eq!(crate::tcp::connection(Token(7)), Some(2));
+        assert_eq!(crate::tcp::connection(Token(12)), None);
     }
 
     #[test]

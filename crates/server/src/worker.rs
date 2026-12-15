@@ -1,5 +1,6 @@
-//! One event loop: a listening socket, the relay sockets of its
-//! allocations, and the `Server` state they share.
+//! One event loop: a UDP listening socket, optionally a TCP one and its
+//! connections, the relay sockets of its allocations, and the `Server`
+//! state they share.
 //!
 //! I/O runs on a mio event loop (epoll on Linux, kqueue on macOS): the
 //! thread waits for any registered socket to become readable, then gives
@@ -9,18 +10,19 @@ use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mio::net::UdpSocket;
+use mio::net::{TcpListener, UdpSocket};
 use mio::{Events, Interest, Poll, Token};
 use turn::{FiveTuple, Transport, is_channel_data};
 
 use crate::batch::{self, MAX_DATAGRAM, RecvBatch, SendBatch};
 use crate::ready::ReadyQueue;
-use crate::relay::Relays;
+use crate::relay::{self, Relays};
 use crate::server::{Config, Server};
 use crate::stats::{self, Report, ReportSlot};
+use crate::tcp::{self, TCP_LISTENER, Tcp};
 
-/// Identifies the listening socket in readiness events. Relay sockets
-/// use tokens from 1 up.
+/// Identifies the UDP listening socket in readiness events. See
+/// `relay::token` for the other tokens.
 const LISTENER: Token = Token(0);
 
 /// Most readiness events taken from the OS per wakeup.
@@ -34,13 +36,15 @@ const LISTENER_EVERY: usize = 16;
 /// How often expired allocations are cleaned up.
 const TICK: Duration = Duration::from_secs(1);
 
-/// Runs an event loop on `socket` until an unrecoverable error.
+/// Runs an event loop on `socket`, and on `tcp_listener` if there is
+/// one, until an unrecoverable error.
 ///
 /// `nonce_secret` keys the nonces; `relay_buffer` is the buffer size for
 /// each relay socket. With a `report` slot, the worker publishes its
 /// counters there once a second, for the `--stats` line.
 pub fn run(
     mut socket: UdpSocket,
+    tcp_listener: Option<TcpListener>,
     config: &Config,
     nonce_secret: &[u8],
     relay_buffer: usize,
@@ -53,9 +57,15 @@ pub fn run(
     let relays = Relays::new(config.relay_ip, poll.registry().try_clone()?, relay_buffer);
     let mut server = Server::new(config, nonce_secret, relays);
 
+    let tcp = match tcp_listener {
+        Some(listener) => Some(Tcp::new(listener, poll.registry().try_clone()?)?),
+        None => None,
+    };
+
     let mut events = Events::with_capacity(EVENTS_CAPACITY);
     let mut io = Io {
         socket,
+        tcp,
         local,
         received: RecvBatch::new(),
         to_clients: SendBatch::new(),
@@ -105,9 +115,11 @@ pub fn run(
     }
 }
 
-/// The listening socket and the buffers its turns use.
+/// The listening sockets and the buffers their turns use.
 struct Io {
     socket: UdpSocket,
+    /// TURN over TCP, unless turned off.
+    tcp: Option<Tcp>,
     /// The listener's address: the server half of every 5-tuple.
     local: SocketAddr,
     /// Received datagrams, from clients and peers alike: one socket has a
@@ -128,14 +140,26 @@ fn pass(io: &mut Io, server: &mut Server, ready: &mut ReadyQueue, now: u64) {
     let mut relay_turns = 0;
     for _ in 0..ready.len() {
         let Some(token) = ready.pop() else { break };
+        if token != LISTENER {
+            relay_turns += 1;
+            if relay_turns % LISTENER_EVERY == 0 && io.listener_turn(server, now) {
+                ready.push(LISTENER);
+            }
+        }
         let more = match token {
             LISTENER => io.listener_turn(server, now),
-            Token(token) => {
-                relay_turns += 1;
-                if relay_turns % LISTENER_EVERY == 0 && io.listener_turn(server, now) {
-                    ready.push(LISTENER);
+            TCP_LISTENER => io.tcp.as_mut().is_some_and(Tcp::accept),
+            token => {
+                if let Some(index) = tcp::connection(token) {
+                    match &mut io.tcp {
+                        Some(tcp) => tcp.turn(index, server, now, &mut io.response),
+                        None => false,
+                    }
+                } else if let Some(slot) = relay::slot(token) {
+                    io.relay_turn(server, slot, now)
+                } else {
+                    false
                 }
-                io.relay_turn(server, token - 1, now)
             }
         };
         if more {
@@ -186,6 +210,7 @@ impl Io {
     fn relay_turn(&mut self, server: &mut Server, slot: usize, now: u64) -> bool {
         let Self {
             socket,
+            tcp,
             received,
             to_clients,
             response,
@@ -193,12 +218,22 @@ impl Io {
         } = self;
         let mut sent = stats::Sent::default();
         let more = server.relay_turn(slot, now, received, response, |packet, tuple| {
+            if tuple.transport == Transport::Tcp {
+                // A TCP client: onto its connection, padded.
+                if let Some(tcp) = tcp.as_mut() {
+                    sent.add(tcp::sent_outcome(tcp.queue_to_client(tuple.client, packet)));
+                }
+                return;
+            }
             if to_clients.is_full() {
                 sent.add(to_clients.flush(socket));
             }
             to_clients.push(packet, tuple.client);
         });
         sent.add(to_clients.flush(socket));
+        if let Some(tcp) = tcp.as_mut() {
+            tcp.flush_queued(server);
+        }
         server.sent_to_clients(sent);
         more
     }

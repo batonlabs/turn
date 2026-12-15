@@ -6,11 +6,15 @@
 //! ```text
 //! TURN_SECRET=... turn-server [--listen ADDR] [--relay-ip IP] [--external-ip IP] [--realm REALM]
 //!                              [--listener-buffer SIZE] [--relay-buffer SIZE]
-//!                              [--threads N] [--stats]
+//!                              [--threads N] [--no-tcp] [--stats]
 //! ```
 //!
 //! The shared secret is read from the environment, not the command
 //! line, where any user on the machine could see it with `ps`.
+//!
+//! Clients reach it over UDP and, unless `--no-tcp`, over TCP on the
+//! same address, for networks that block UDP. The peer side is UDP
+//! either way.
 //!
 //! The server runs one worker thread per core. Each opens its own
 //! listening socket on the same address with `SO_REUSEPORT`, and the
@@ -25,6 +29,7 @@ mod ready;
 mod relay;
 mod server;
 mod stats;
+mod tcp;
 mod worker;
 
 use std::io::{self, ErrorKind};
@@ -32,7 +37,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mio::net::UdpSocket;
+use mio::net::{TcpListener, UdpSocket};
 use socket2::{Domain, Protocol, Socket, Type};
 use turn::Lifetimes;
 
@@ -63,6 +68,8 @@ struct Options {
     stats: bool,
     /// Worker threads, each with its own listening socket.
     threads: usize,
+    /// Also listen for TURN over TCP.
+    tcp: bool,
     config: Config,
 }
 
@@ -73,18 +80,29 @@ fn main() -> io::Result<()> {
         relay_buffer,
         stats,
         threads,
+        tcp,
         config,
     } = parse_args()?;
 
     let listeners = bind_listeners(listen, threads)?;
     let local = listeners[0].local_addr()?;
+    // TCP on the same address, the port the UDP sockets got included.
+    let tcp_listeners: Vec<Option<TcpListener>> = if tcp {
+        bind_tcp_listeners(local, threads)?
+            .into_iter()
+            .map(Some)
+            .collect()
+    } else {
+        (0..threads).map(|_| None).collect()
+    };
     let granted = listeners
         .iter()
         .map(|socket| set_buffers(socket, listener_buffer))
         .min()
         .unwrap_or(0);
     eprintln!(
-        "listening on udp {local} with {threads} worker{} (buffer {}), relaying on {}{}, realm {:?}",
+        "listening on {} {local} with {threads} worker{} (buffer {}), relaying on {}{}, realm {:?}",
+        if tcp { "udp and tcp" } else { "udp" },
         if threads == 1 { "" } else { "s" },
         human(granted),
         config.relay_ip,
@@ -116,7 +134,7 @@ fn main() -> io::Result<()> {
     let config = Arc::new(config);
     let reports: Arc<[Mutex<Report>]> = (0..threads).map(|_| Mutex::default()).collect();
 
-    for (i, socket) in listeners.into_iter().enumerate() {
+    for (i, (socket, tcp_listener)) in listeners.into_iter().zip(tcp_listeners).enumerate() {
         let config = Arc::clone(&config);
         let report = Arc::clone(&reports);
         std::thread::Builder::new()
@@ -126,8 +144,14 @@ fn main() -> io::Result<()> {
                     reports: report,
                     index: i,
                 });
-                let result =
-                    worker::run(socket, &config, &nonce_secret, relay_buffer, slot.as_ref());
+                let result = worker::run(
+                    socket,
+                    tcp_listener,
+                    &config,
+                    &nonce_secret,
+                    relay_buffer,
+                    slot.as_ref(),
+                );
                 // A worker only returns on a fatal error. Its clients would
                 // go unanswered, so stop the whole server.
                 if let Err(err) = result {
@@ -161,6 +185,23 @@ fn bind_listeners(listen: SocketAddr, threads: usize) -> io::Result<Vec<UdpSocke
         sockets.push(socket);
     }
     Ok(sockets)
+}
+
+/// Binds `threads` TCP listening sockets to `addr`, all with
+/// `SO_REUSEPORT`, so the kernel spreads new connections across them.
+fn bind_tcp_listeners(addr: SocketAddr, threads: usize) -> io::Result<Vec<TcpListener>> {
+    (0..threads)
+        .map(|_| {
+            let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+            // Restarting must not wait for old connections to time out.
+            socket.set_reuse_address(true)?;
+            socket.set_reuse_port(true)?;
+            socket.set_nonblocking(true)?;
+            socket.bind(&addr.into())?;
+            socket.listen(1024)?;
+            Ok(TcpListener::from_std(socket.into()))
+        })
+        .collect()
 }
 
 /// Prints one `--stats` line a second, summed over every worker.
@@ -199,10 +240,18 @@ fn parse_args() -> io::Result<Options> {
     let mut threads = default_threads();
     let mut args = std::env::args().skip(1);
     let mut stats = false;
+    let mut tcp = true;
     while let Some(flag) = args.next() {
-        if flag == "--stats" {
-            stats = true;
-            continue;
+        match flag.as_str() {
+            "--stats" => {
+                stats = true;
+                continue;
+            }
+            "--no-tcp" => {
+                tcp = false;
+                continue;
+            }
+            _ => {}
         }
         let value = args
             .next()
@@ -256,6 +305,7 @@ fn parse_args() -> io::Result<Options> {
         relay_buffer,
         stats,
         threads,
+        tcp,
         config: Config {
             realm,
             secret: secret.into_bytes(),

@@ -8,6 +8,7 @@ getting what it asked for.
 | Port | Protocol | Purpose |
 |---|---|---|
 | 3478 | UDP | STUN and TURN requests, and ChannelData from clients |
+| 3478 | TCP | The same over TCP, for networks that block UDP (`--no-tcp` turns it off) |
 | 49152–65535 | UDP | Relay sockets, one per allocation, where peers send |
 
 Open both in the firewall. Relay ports are picked at random from the range;

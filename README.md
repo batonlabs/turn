@@ -11,7 +11,7 @@ Work in progress. Nothing here is ready to use yet. See [VISION.md](VISION.md) f
 | [`crates/stun`](crates/stun) | STUN messages (RFC 8489): parsing and encoding, no I/O |
 | [`crates/turn`](crates/turn) | TURN (RFC 8656): methods, attributes, error codes, built on `stun`. No I/O |
 | [`crates/bench`](crates/bench) | Load generators and scripts for benchmarking TURN servers; method and results in its README |
-| [`crates/server`](crates/server) | The server binary, `turn-server`: STUN Binding and TURN relaying over UDP |
+| [`crates/server`](crates/server) | The server binary, `turn-server`: STUN Binding and TURN relaying, clients over UDP or TCP |
 
 ## Running
 
@@ -33,6 +33,7 @@ TURN_SECRET=change-me cargo run --release -p batonlabs-turn-server -- --relay-ip
 | `--listener-buffer` | `8M` | Receive and send buffer of the listening socket |
 | `--relay-buffer` | `512K` | Receive and send buffer of each relay socket |
 | `--threads` | one per core on Linux, 1 elsewhere | Worker threads, each with its own listening socket (`SO_REUSEPORT`) |
+| `--no-tcp` | TCP on | Don't listen for TURN over TCP (on the same address as UDP) |
 | `--stats` | off | Print counters once a second: datagrams each way, and drops by reason |
 
 For production hosts (kernel limits, file descriptors, checking for drops), see [DEPLOYMENT.md](DEPLOYMENT.md).
