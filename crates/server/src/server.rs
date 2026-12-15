@@ -668,7 +668,7 @@ mod tests {
     fn server() -> (Poll, Server) {
         let poll = Poll::new().unwrap();
         let ip = IpAddr::from([127, 0, 0, 1]);
-        let relays = Relays::new(ip, poll.registry().try_clone().unwrap());
+        let relays = Relays::new(ip, poll.registry().try_clone().unwrap(), 64 * 1024);
         let config = Config {
             realm: REALM.to_owned(),
             secret: SECRET.to_vec(),

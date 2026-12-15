@@ -13,6 +13,8 @@ use std::net::{IpAddr, SocketAddr};
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
 
+use crate::buffer::{human, set_buffers};
+
 /// First port handed out: the start of the dynamic range (RFC 8656,
 /// section 7.2, recommends 49152 to 65535).
 const PORT_MIN: u16 = 49152;
@@ -36,18 +38,25 @@ pub struct Relays {
     free: Vec<usize>,
     /// Relayed address to slot, to close a socket when its allocation ends.
     by_addr: HashMap<SocketAddr, usize>,
+    /// Receive and send buffer size asked for on each socket.
+    buffer: usize,
+    /// Set once the kernel has capped a relay buffer, so that is logged
+    /// once rather than for every allocation.
+    warned: bool,
 }
 
 impl Relays {
-    /// No sockets yet. New ones are bound on `ip` and registered with
-    /// `registry`.
-    pub fn new(ip: IpAddr, registry: Registry) -> Self {
+    /// No sockets yet. New ones are bound on `ip`, given `buffer`-byte
+    /// receive and send buffers, and registered with `registry`.
+    pub fn new(ip: IpAddr, registry: Registry, buffer: usize) -> Self {
         Self {
             ip,
             registry,
             slots: Vec::new(),
             free: Vec::new(),
             by_addr: HashMap::new(),
+            buffer,
+            warned: false,
         }
     }
 
@@ -68,6 +77,15 @@ impl Relays {
                 Err(err) => return Err(err),
             };
             let addr = socket.local_addr()?;
+            let granted = set_buffers(&socket, self.buffer);
+            if granted < self.buffer && !self.warned {
+                eprintln!(
+                    "relay buffers capped at {} (asked {}): raise the kernel limit, see DEPLOYMENT.md",
+                    human(granted),
+                    human(self.buffer)
+                );
+                self.warned = true;
+            }
             let slot = self.free.pop().unwrap_or(self.slots.len());
             self.registry
                 .register(&mut socket, Token(slot + 1), Interest::READABLE)?;
@@ -145,7 +163,10 @@ mod tests {
     fn relays() -> (Poll, Relays) {
         let poll = Poll::new().unwrap();
         let registry = poll.registry().try_clone().unwrap();
-        (poll, Relays::new(IpAddr::from([127, 0, 0, 1]), registry))
+        (
+            poll,
+            Relays::new(IpAddr::from([127, 0, 0, 1]), registry, 64 * 1024),
+        )
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! TURN_SECRET=... turn-server [--listen ADDR] [--relay-ip IP] [--realm REALM]
+//!                              [--listener-buffer SIZE] [--relay-buffer SIZE]
 //! ```
 //!
 //! The shared secret is read from the environment, not the command
@@ -14,6 +15,7 @@
 //! thread waits for any registered socket to become readable, then
 //! drains it.
 
+mod buffer;
 mod relay;
 mod server;
 
@@ -25,6 +27,7 @@ use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token};
 use turn::{FiveTuple, Lifetimes, Transport, is_channel_data};
 
+use crate::buffer::{human, parse_size, set_buffers};
 use crate::relay::Relays;
 use crate::server::{Config, Server};
 
@@ -33,6 +36,14 @@ const DEFAULT_LISTEN: &str = "0.0.0.0:3478";
 
 /// Default REALM.
 const DEFAULT_REALM: &str = "batonlabs";
+
+/// Default listener buffer. Every client's traffic arrives on the
+/// listener, so it absorbs everyone's bursts.
+const DEFAULT_LISTENER_BUFFER: usize = 8 * 1024 * 1024;
+
+/// Default relay socket buffer. A relay socket carries one allocation's
+/// peer traffic, so far less is enough, and there can be thousands.
+const DEFAULT_RELAY_BUFFER: usize = 512 * 1024;
 
 /// Largest datagram we accept. STUN messages that browsers send are a
 /// few hundred bytes at most.
@@ -48,20 +59,43 @@ const EVENTS_CAPACITY: usize = 1024;
 /// How often expired allocations are cleaned up.
 const TICK: Duration = Duration::from_secs(1);
 
+/// Everything read from the command line and environment.
+struct Options {
+    listen: SocketAddr,
+    listener_buffer: usize,
+    relay_buffer: usize,
+    config: Config,
+}
+
 fn main() -> io::Result<()> {
-    let (listen, config) = parse_args()?;
+    let Options {
+        listen,
+        listener_buffer,
+        relay_buffer,
+        config,
+    } = parse_args()?;
 
     let mut socket = UdpSocket::bind(listen)?;
     let local = socket.local_addr()?;
+    let granted = set_buffers(&socket, listener_buffer);
     eprintln!(
-        "listening on udp {local}, relaying on {}, realm {:?}",
-        config.relay_ip, config.realm
+        "listening on udp {local} (buffer {}), relaying on {}, realm {:?}",
+        human(granted),
+        config.relay_ip,
+        config.realm
     );
+    if granted < listener_buffer {
+        eprintln!(
+            "listener buffer capped at {} (asked {}): raise the kernel limit, see DEPLOYMENT.md",
+            human(granted),
+            human(listener_buffer)
+        );
+    }
 
     let mut poll = Poll::new()?;
     poll.registry()
         .register(&mut socket, LISTENER, Interest::READABLE)?;
-    let relays = Relays::new(config.relay_ip, poll.registry().try_clone()?);
+    let relays = Relays::new(config.relay_ip, poll.registry().try_clone()?, relay_buffer);
 
     let mut nonce_secret = [0u8; 32];
     getrandom::fill(&mut nonce_secret).map_err(io::Error::other)?;
@@ -164,12 +198,17 @@ fn send(socket: &UdpSocket, packet: &[u8], to: SocketAddr) {
 
 /// Reads the listen address and settings from the command line and the
 /// environment.
-fn parse_args() -> io::Result<(SocketAddr, Config)> {
+fn parse_args() -> io::Result<Options> {
     let invalid = |message: String| io::Error::new(ErrorKind::InvalidInput, message);
 
     let mut listen = DEFAULT_LISTEN.to_owned();
     let mut relay_ip = None;
     let mut realm = DEFAULT_REALM.to_owned();
+    let mut listener_buffer = DEFAULT_LISTENER_BUFFER;
+    let mut relay_buffer = DEFAULT_RELAY_BUFFER;
+    let size = |flag: &str, value: &str| {
+        parse_size(value).ok_or_else(|| invalid(format!("{flag}: not a size: {value}")))
+    };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let value = args
@@ -179,6 +218,8 @@ fn parse_args() -> io::Result<(SocketAddr, Config)> {
             "--listen" => listen = value,
             "--relay-ip" => relay_ip = Some(value),
             "--realm" => realm = value,
+            "--listener-buffer" => listener_buffer = size(&flag, &value)?,
+            "--relay-buffer" => relay_buffer = size(&flag, &value)?,
             _ => return Err(invalid(format!("unknown flag {flag}"))),
         }
     }
@@ -202,15 +243,17 @@ fn parse_args() -> io::Result<(SocketAddr, Config)> {
     let secret = std::env::var("TURN_SECRET")
         .map_err(|_| invalid("set TURN_SECRET to the TURN REST shared secret".into()))?;
 
-    Ok((
+    Ok(Options {
         listen,
-        Config {
+        listener_buffer,
+        relay_buffer,
+        config: Config {
             realm,
             secret: secret.into_bytes(),
             relay_ip,
             lifetimes: Lifetimes::RFC,
         },
-    ))
+    })
 }
 
 /// Seconds since the Unix epoch.
