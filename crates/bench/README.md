@@ -43,6 +43,23 @@ docker exec -e SERVER_BIN=/target/release/turn-server -e BIN_DIR=/target/release
 `scripts/profile.sh` runs `multi` under `perf` and prints where the
 server's time goes.
 
+### Other TURN servers
+
+`SERVER_CMD` replaces turn-server with any command that serves TURN over
+UDP on `127.0.0.1:3478`. It runs pinned to the same core. For coturn,
+with the config in `servers/` that sets it up the same way (UDP only,
+shared secret `bench-secret`, relaying on loopback):
+
+```sh
+docker exec turnbench sh -c 'apt-get install -y coturn'
+docker exec -e SERVER_CMD="turnserver -c /src/crates/bench/servers/coturn.conf" \
+  -e BIN_DIR=/target/release turnbench crates/bench/scripts/single.sh out 1200 300000 0
+```
+
+`SECRET` sets the shared secret the load generator signs credentials
+with (default `bench-secret`). `BENCH_USER_PREFIX` is put in front of
+each username, for servers that expect more in it than a user name.
+
 ## Reading the results
 
 Each script starts a fresh server pinned to core 0 and runs the load on
@@ -99,3 +116,23 @@ How each change moved these:
 | Socket buffers (8 MiB listener) | the listener dropped 6–54% of datagrams at 20k–300k pps; now none |
 | Batching with `recvmmsg`/`sendmmsg` | single allocation flat out: 750k → 1.18M pps |
 | One batch per socket per turn | under 3x overload, Binding answered in about 1 s → under 1 ms; relayed 400k → 700k pps |
+
+### Compared with coturn
+
+Same rig and load, each server held to one core. coturn 4.6.1 (Debian's
+package), configured by `servers/coturn.conf`.
+
+| | turn-server | coturn |
+|---|---|---|
+| One allocation, flat out, client to peer | 1.08M pps | 720k pps |
+| One allocation, flat out, peer to client | 1.04M pps | 633k pps |
+| One allocation at 300k pps: CPU | 62–65% | 65% |
+| 1000 allocations, 200k pps total: CPU | 80% | 98% |
+| Binding answered at that load, p50 / p99 | 0.04 / 1.4 ms | 0.10 / 2.1 ms |
+| Binding answered under 3x overload, p50 / p99 | 0.40 / 2.2 ms | 60 / 90 ms |
+
+Read this as per-core efficiency, not capacity: coturn is multi-threaded
+and normally uses every core, while turn-server runs on one thread so
+far. Throughput under overload is left out: past about 400k pps the load
+generator's own sockets drop datagrams, so what it counts as delivered
+undercounts the server.

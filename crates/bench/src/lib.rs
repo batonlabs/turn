@@ -63,7 +63,11 @@ impl Client {
         let challenge = Message::parse(&challenge).expect("parse challenge");
         let realm = attribute(&challenge, AttributeType::REALM);
         let nonce = attribute(&challenge, AttributeType::NONCE);
-        let (username, password) = RestCredentials::new(secret).issue(user, unix_now() + 3600);
+        // Some servers expect more in the username than the user, such as
+        // a project ID: BENCH_USER_PREFIX goes in front of it.
+        let prefix = std::env::var("BENCH_USER_PREFIX").unwrap_or_default();
+        let (username, password) =
+            RestCredentials::new(secret).issue(&format!("{prefix}{user}"), unix_now() + 3600);
         let key = long_term_key(username.as_bytes(), &realm, password.as_bytes());
         let mut client = Self {
             socket,

@@ -11,12 +11,27 @@ DIR=$1; COUNT=$2; RATE=$3
 SERVER_BIN=${SERVER_BIN:-target/release/turn-server}
 BIN_DIR=${BIN_DIR:-target/release}
 LISTEN=127.0.0.1:3478
+# The TURN REST shared secret the load generator uses.
+SECRET=${SECRET:-bench-secret}
+stop_servers() {
+  pkill -f "listen $LISTEN" 2>/dev/null || true
+  [ -n "$SERVER_CMD" ] && pkill -f "$SERVER_CMD" 2>/dev/null || true
+  sleep 0.3
+}
+# Starts the server under test on core 0, with extra flags for ours.
+start_server() {
+  if [ -n "$SERVER_CMD" ]; then
+    taskset -c 0 sh -c "exec $SERVER_CMD" >/dev/null 2>&1 &
+  else
+    TURN_SECRET="$SECRET" taskset -c 0 "$SERVER_BIN" --listen $LISTEN "$@" &
+  fi
+  PID=$!; sleep 0.5
+}
 ulimit -n 65536
 
-pkill -f "listen $LISTEN" 2>/dev/null || true; sleep 0.3
-TURN_SECRET=bench-secret taskset -c 0 "$SERVER_BIN" --listen $LISTEN >/dev/null 2>&1 &
-PID=$!; sleep 0.5
-taskset -c 2-9 "$BIN_DIR/multi" $LISTEN bench-secret $DIR $COUNT $RATE 1200 9 2>/tmp/bench-multi.err >/tmp/bench-multi.out &
+stop_servers
+start_server >/dev/null 2>&1
+taskset -c 2-9 "$BIN_DIR/multi" $LISTEN "$SECRET" $DIR $COUNT $RATE 1200 9 2>/tmp/bench-multi.err >/tmp/bench-multi.out &
 BENCH=$!
 while ! grep -q ready /tmp/bench-multi.err 2>/dev/null; do sleep 0.1; done
 sleep 2

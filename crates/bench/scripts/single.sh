@@ -8,16 +8,33 @@
 # prints the server's CPU over 5 steady seconds, the kernel's
 # receive-buffer drops, and what the load generator measured.
 #
-# SERVER_BIN and BIN_DIR override where the binaries are found.
+# SERVER_BIN and BIN_DIR override where the binaries are found. To
+# benchmark another TURN server, set SERVER_CMD to the command that runs
+# it on 127.0.0.1:3478 with shared secret bench-secret (see ../servers/).
 set -e
 DIR=$1; SIZE=$2; shift 2
 SERVER_BIN=${SERVER_BIN:-target/release/turn-server}
 BIN_DIR=${BIN_DIR:-target/release}
 LISTEN=127.0.0.1:3478
+# The TURN REST shared secret the load generator uses.
+SECRET=${SECRET:-bench-secret}
+stop_servers() {
+  pkill -f "listen $LISTEN" 2>/dev/null || true
+  [ -n "$SERVER_CMD" ] && pkill -f "$SERVER_CMD" 2>/dev/null || true
+  sleep 0.3
+}
+# Starts the server under test on core 0, with extra flags for ours.
+start_server() {
+  if [ -n "$SERVER_CMD" ]; then
+    taskset -c 0 sh -c "exec $SERVER_CMD" >/dev/null 2>&1 &
+  else
+    TURN_SECRET="$SECRET" taskset -c 0 "$SERVER_BIN" --listen $LISTEN "$@" &
+  fi
+  PID=$!; sleep 0.5
+}
 
-pkill -f "listen $LISTEN" 2>/dev/null || true; sleep 0.3
-TURN_SECRET=bench-secret taskset -c 0 "$SERVER_BIN" --listen $LISTEN >/dev/null 2>&1 &
-PID=$!; sleep 0.5
+stop_servers
+start_server >/dev/null 2>&1
 HZ=$(getconf CLK_TCK)
 ticks() { awk '{print $14+$15}' /proc/$PID/stat; }
 drops() { awk '/^Udp:/{n++} n==2{print $6; exit}' /proc/net/snmp; }
@@ -25,7 +42,7 @@ for rate in "$@"; do
   d0=$(drops)
   ( sleep 2; a=$(ticks); sleep 5; b=$(ticks); echo "$(( (b-a) * 100 / (5*HZ) ))" > /tmp/bench-cpu ) &
   SAMPLER=$!
-  line=$(taskset -c 2-9 "$BIN_DIR/single" $LISTEN bench-secret $DIR $SIZE 8 $rate 2>/dev/null)
+  line=$(taskset -c 2-9 "$BIN_DIR/single" $LISTEN "$SECRET" $DIR $SIZE 8 $rate 2>/dev/null)
   wait $SAMPLER
   printf "rate %-7s server CPU %3s%%  kernel drops %-8s %s\n" "$rate" "$(cat /tmp/bench-cpu)" "$(( $(drops) - d0 ))" "$line"
   sleep 1
