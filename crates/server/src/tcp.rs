@@ -48,6 +48,11 @@ const READ_CHUNK: usize = 16 * 1024;
 /// Connections accepted per turn of the listener.
 const ACCEPTS_PER_TURN: usize = 64;
 
+/// Seconds a connection may go without an allocation before it is
+/// closed: one that never authenticates, or stalls in the TLS handshake,
+/// or whose allocation ended, would otherwise hold its socket for good.
+pub const IDLE_TIMEOUT: u64 = 30;
+
 /// Most bytes queued for one client before media for it is dropped.
 pub const OUTBOX_CAP: usize = 256 * 1024;
 
@@ -73,6 +78,8 @@ struct Connection {
     /// Bytes to send; `outbox[sent..]` has not been taken yet.
     outbox: Vec<u8>,
     sent: usize,
+    /// When it was last seen with an allocation, or accepted.
+    idle_since: u64,
 }
 
 impl Connection {
@@ -292,9 +299,9 @@ impl Tcp {
     }
 
     /// Accepts connections waiting on the listener behind `token`
-    /// ([`TCP_LISTENER`] or [`TLS_LISTENER`]), up to [`ACCEPTS_PER_TURN`].
-    /// Returns whether more may be waiting.
-    pub fn accept(&mut self, token: Token) -> bool {
+    /// ([`TCP_LISTENER`] or [`TLS_LISTENER`]), up to [`ACCEPTS_PER_TURN`],
+    /// at `now` in Unix seconds. Returns whether more may be waiting.
+    pub fn accept(&mut self, token: Token, now: u64) -> bool {
         let listener = if token == TLS_LISTENER {
             self.tls.as_mut()
         } else {
@@ -365,6 +372,7 @@ impl Tcp {
                 end: 0,
                 outbox: Vec::new(),
                 sent: 0,
+                idle_since: now,
             };
             if index == self.connections.len() {
                 self.connections.push(Some(connection));
@@ -458,6 +466,27 @@ impl Tcp {
                 self.close(index, server);
             }
         }
+    }
+
+    /// Closes connections that have gone [`IDLE_TIMEOUT`] seconds
+    /// without an allocation. Call it about once a second.
+    pub fn close_idle(&mut self, server: &mut Server, now: u64) {
+        for index in 0..self.connections.len() {
+            let Some(connection) = &mut self.connections[index] else {
+                continue;
+            };
+            if server.has_allocation(&connection.tuple) {
+                connection.idle_since = now;
+            } else if now.saturating_sub(connection.idle_since) >= IDLE_TIMEOUT {
+                self.close(index, server);
+            }
+        }
+    }
+
+    /// How many connections are open.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.connections.len() - self.free.len()
     }
 
     /// Closes connection `index` and deletes its allocation.
@@ -654,6 +683,45 @@ mod tests {
         let class = Message::parse(&response).unwrap().message_type().class;
         assert_eq!(class, Class::SuccessResponse);
         relayed
+    }
+
+    #[test]
+    fn closes_connections_left_without_an_allocation() {
+        let mut poll = mio::Poll::new().unwrap();
+        let listener = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry = || poll.registry().try_clone().unwrap();
+        let mut tcp = super::Tcp::new(Some(listener), None, registry()).unwrap();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let config = Config {
+            realm: REALM.to_owned(),
+            relay_ip: ip,
+            external_ip: ip,
+            lifetimes: Lifetimes::RFC,
+            relay_buffer: 64 * 1024,
+            relay_ports: crate::relay::DEFAULT_PORTS,
+        };
+        let relays =
+            crate::relay::Relays::new(ip, registry(), 64 * 1024, config.relay_ports.clone());
+        let hooks = std::sync::Arc::new(crate::hooks::RestHooks::new(SECRET));
+        let mut server = crate::server::Server::new(&config, b"nonce secret", relays, hooks);
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let mut events = mio::Events::with_capacity(8);
+        poll.poll(&mut events, Some(Duration::from_secs(2)))
+            .unwrap();
+        let now = 1_800_000_000;
+        tcp.accept(super::TCP_LISTENER, now);
+        assert_eq!(tcp.len(), 1);
+
+        tcp.close_idle(&mut server, now + super::IDLE_TIMEOUT - 1);
+        assert_eq!(tcp.len(), 1);
+        tcp.close_idle(&mut server, now + super::IDLE_TIMEOUT);
+        assert_eq!(tcp.len(), 0);
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
     }
 
     #[test]

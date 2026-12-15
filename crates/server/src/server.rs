@@ -611,6 +611,11 @@ impl Server {
         }
     }
 
+    /// Whether `tuple` has an allocation.
+    pub fn has_allocation(&self, tuple: &FiveTuple) -> bool {
+        self.allocations.get(tuple).is_some()
+    }
+
     /// The allocation on `tuple`, if any.
     #[cfg(test)]
     pub fn allocation(&self, tuple: &FiveTuple) -> Option<&turn::Allocation> {

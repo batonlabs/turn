@@ -113,10 +113,11 @@ pub fn run(
         longest_pass = longest_pass.max(pass_started.elapsed());
 
         if now != last_expire {
-            if let Some(tcp) = &io.tcp {
+            if let Some(tcp) = &mut io.tcp {
                 for token in tcp.paused_listeners() {
                     ready.push(token);
                 }
+                tcp.close_idle(&mut server, now);
             }
             server.expire(now);
             last_expire = now;
@@ -166,7 +167,9 @@ fn pass(io: &mut Io, server: &mut Server, ready: &mut ReadyQueue, now: u64) {
         }
         let more = match token {
             LISTENER => io.listener_turn(server, now),
-            TCP_LISTENER | TLS_LISTENER => io.tcp.as_mut().is_some_and(|tcp| tcp.accept(token)),
+            TCP_LISTENER | TLS_LISTENER => {
+                io.tcp.as_mut().is_some_and(|tcp| tcp.accept(token, now))
+            }
             token => {
                 if let Some(index) = tcp::connection(token) {
                     match &mut io.tcp {
