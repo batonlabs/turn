@@ -7,14 +7,16 @@
 //! TURN_SECRET=... turn-server [--listen ADDR] [--relay-ip IP] [--external-ip IP] [--realm REALM]
 //!                              [--listener-buffer SIZE] [--relay-buffer SIZE]
 //!                              [--threads N] [--no-tcp] [--stats]
+//!                              [--tls-listen ADDR --cert PEM --key PEM]
 //! ```
 //!
 //! The shared secret is read from the environment, not the command
 //! line, where any user on the machine could see it with `ps`.
 //!
 //! Clients reach it over UDP and, unless `--no-tcp`, over TCP on the
-//! same address, for networks that block UDP. The peer side is UDP
-//! either way.
+//! same address, for networks that block UDP; and with `--tls-listen`,
+//! over TLS, usually on 443, for networks that only let HTTPS through.
+//! The peer side is UDP either way.
 //!
 //! The server runs one worker thread per core. Each opens its own
 //! listening socket on the same address with `SO_REUSEPORT`, and the
@@ -70,6 +72,8 @@ struct Options {
     threads: usize,
     /// Also listen for TURN over TCP.
     tcp: bool,
+    /// Also listen for TURN over TLS, on this address with this config.
+    tls: Option<(SocketAddr, Arc<rustls::ServerConfig>)>,
     config: Config,
 }
 
@@ -81,6 +85,7 @@ fn main() -> io::Result<()> {
         stats,
         threads,
         tcp,
+        tls,
         config,
     } = parse_args()?;
 
@@ -95,6 +100,16 @@ fn main() -> io::Result<()> {
     } else {
         (0..threads).map(|_| None).collect()
     };
+    let tls_listeners: Vec<Option<(TcpListener, Arc<rustls::ServerConfig>)>> = match &tls {
+        Some((addr, tls_config)) => bind_tcp_listeners(*addr, threads)?
+            .into_iter()
+            .map(|listener| Some((listener, Arc::clone(tls_config))))
+            .collect(),
+        None => (0..threads).map(|_| None).collect(),
+    };
+    if let Some((addr, _)) = &tls {
+        eprintln!("listening on tls {addr}");
+    }
     let granted = listeners
         .iter()
         .map(|socket| set_buffers(socket, listener_buffer))
@@ -134,7 +149,8 @@ fn main() -> io::Result<()> {
     let config = Arc::new(config);
     let reports: Arc<[Mutex<Report>]> = (0..threads).map(|_| Mutex::default()).collect();
 
-    for (i, (socket, tcp_listener)) in listeners.into_iter().zip(tcp_listeners).enumerate() {
+    let workers = listeners.into_iter().zip(tcp_listeners).zip(tls_listeners);
+    for (i, ((socket, tcp_listener), tls_listener)) in workers.enumerate() {
         let config = Arc::clone(&config);
         let report = Arc::clone(&reports);
         std::thread::Builder::new()
@@ -147,6 +163,7 @@ fn main() -> io::Result<()> {
                 let result = worker::run(
                     socket,
                     tcp_listener,
+                    tls_listener,
                     &config,
                     &nonce_secret,
                     relay_buffer,
@@ -238,6 +255,7 @@ fn parse_args() -> io::Result<Options> {
         parse_size(value).ok_or_else(|| invalid(format!("{flag}: not a size: {value}")))
     };
     let mut threads = default_threads();
+    let (mut tls_listen, mut cert, mut key) = (None, None, None);
     let mut args = std::env::args().skip(1);
     let mut stats = false;
     let mut tcp = true;
@@ -263,6 +281,9 @@ fn parse_args() -> io::Result<Options> {
             "--realm" => realm = value,
             "--listener-buffer" => listener_buffer = size(&flag, &value)?,
             "--relay-buffer" => relay_buffer = size(&flag, &value)?,
+            "--tls-listen" => tls_listen = Some(value),
+            "--cert" => cert = Some(value),
+            "--key" => key = Some(value),
             "--threads" => {
                 threads =
                     value.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
@@ -296,6 +317,18 @@ fn parse_args() -> io::Result<Options> {
             .map_err(|err| invalid(format!("--external-ip: {err}")))?,
         None => relay_ip,
     };
+    let tls = match (tls_listen, cert, key) {
+        (None, None, None) => None,
+        (Some(addr), Some(cert), Some(key)) => {
+            let addr: SocketAddr = addr
+                .parse()
+                .map_err(|err| invalid(format!("--tls-listen: {err}")))?;
+            Some((addr, tls_config(&cert, &key)?))
+        }
+        _ => {
+            return Err(invalid("--tls-listen, --cert and --key go together".into()));
+        }
+    };
     let secret = std::env::var("TURN_SECRET")
         .map_err(|_| invalid("set TURN_SECRET to the TURN REST shared secret".into()))?;
 
@@ -306,6 +339,7 @@ fn parse_args() -> io::Result<Options> {
         stats,
         threads,
         tcp,
+        tls,
         config: Config {
             realm,
             secret: secret.into_bytes(),
@@ -314,6 +348,31 @@ fn parse_args() -> io::Result<Options> {
             lifetimes: Lifetimes::RFC,
         },
     })
+}
+
+/// The TLS server configuration: the certificate chain and private key in
+/// PEM files, TLS 1.2 and 1.3, no client certificates.
+pub(crate) fn tls_config(cert: &str, key: &str) -> io::Result<Arc<rustls::ServerConfig>> {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+    let invalid = |what: &str, err: &dyn std::fmt::Display| {
+        io::Error::new(ErrorKind::InvalidInput, format!("{what}: {err}"))
+    };
+    let chain = CertificateDer::pem_file_iter(cert)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|err| invalid(&format!("--cert {cert}"), &err))?;
+    let key =
+        PrivateKeyDer::from_pem_file(key).map_err(|err| invalid(&format!("--key {key}"), &err))?;
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| invalid("tls", &err))?
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .map_err(|err| invalid("--cert and --key", &err))?;
+    Ok(Arc::new(config))
 }
 
 /// One worker per core on Linux. Elsewhere one: other kernels do not

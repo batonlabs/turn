@@ -1,4 +1,5 @@
-//! TURN over TCP: the listening socket and every client connection.
+//! TURN over TCP and TLS: the listening sockets and every client
+//! connection.
 //!
 //! The peer side of an allocation is always UDP; only the client side is
 //! a TCP connection (RFC 8656, section 3.1). Each connection is one
@@ -12,13 +13,21 @@
 //! outbox grow without bound, so past [`OUTBOX_CAP`] media for it is
 //! dropped, a whole frame at a time, as UDP would drop it; STUN responses
 //! are always kept.
+//!
+//! Over TLS the same happens inside the encryption. rustls does no I/O of
+//! its own: ciphertext read from the socket goes in, plaintext comes out
+//! into the inbox; plaintext from the outbox goes in, ciphertext comes
+//! out to the socket. So framing, the outbox cap and padding all work on
+//! plaintext, as for plain TCP.
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry, Token};
+use rustls::{ServerConfig, ServerConnection};
 use turn::stream::{FrameError, frame_len, stream_padding};
 use turn::{FiveTuple, Transport, is_channel_data};
 
@@ -26,8 +35,11 @@ use crate::server::Server;
 use crate::stats::Sent;
 
 /// Token of the TCP listening socket. Connections take the odd tokens
-/// from 3 (see `relay::token` for the whole layout).
+/// from 5 (see `relay::token` for the whole layout).
 pub const TCP_LISTENER: Token = Token(1);
+
+/// Token of the TLS listening socket.
+pub const TLS_LISTENER: Token = Token(2);
 
 /// Bytes read from a connection per turn, so a busy connection cannot
 /// hold the event loop.
@@ -41,16 +53,18 @@ pub const OUTBOX_CAP: usize = 256 * 1024;
 
 /// The connection index behind `token`, if it is a connection's.
 pub fn connection(token: Token) -> Option<usize> {
-    (token.0 >= 3 && token.0 % 2 == 1).then(|| (token.0 - 3) / 2)
+    (token.0 >= 5 && token.0 % 2 == 1).then(|| (token.0 - 5) / 2)
 }
 
 fn token_of(index: usize) -> Token {
-    Token(3 + 2 * index)
+    Token(5 + 2 * index)
 }
 
 /// One client connection.
 struct Connection {
     stream: TcpStream,
+    /// The TLS session, for connections accepted on the TLS listener.
+    tls: Option<Box<ServerConnection>>,
     tuple: FiveTuple,
     /// Received bytes; `inbox[start..end]` is not yet framed.
     inbox: Vec<u8>,
@@ -77,6 +91,9 @@ impl Connection {
     /// Writes as much of the outbox as the kernel takes. An error means
     /// the connection is broken.
     fn flush(&mut self) -> io::Result<()> {
+        if self.tls.is_some() {
+            return self.flush_tls();
+        }
         while self.sent < self.outbox.len() {
             match self.stream.write(&self.outbox[self.sent..]) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
@@ -95,11 +112,39 @@ impl Connection {
         Ok(())
     }
 
-    /// Reads up to [`READ_CHUNK`] bytes into the inbox. Returns how many,
-    /// 0 meaning nothing was waiting, or an error if the connection is
-    /// closed or broken.
-    fn read(&mut self) -> io::Result<usize> {
-        // Move what is left to the front once it is out of the way.
+    /// Hands the outbox to the TLS session to encrypt, and writes its
+    /// ciphertext to the socket, as much as each will take.
+    fn flush_tls(&mut self) -> io::Result<()> {
+        let Some(tls) = self.tls.as_mut() else {
+            return Ok(());
+        };
+        loop {
+            // rustls holds a bounded amount of plaintext; the rest stays
+            // in the outbox, where the cap applies.
+            if self.sent < self.outbox.len() {
+                self.sent += tls.writer().write(&self.outbox[self.sent..])?;
+            }
+            if !tls.wants_write() {
+                break;
+            }
+            match tls.write_tls(&mut self.stream) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if self.sent == self.outbox.len() {
+            self.outbox.clear();
+            self.sent = 0;
+        }
+        Ok(())
+    }
+
+    /// Makes room for at least [`READ_CHUNK`] more bytes in the inbox,
+    /// moving what is left to the front once it is out of the way.
+    fn make_room(&mut self) {
         if self.start == self.end {
             self.start = 0;
             self.end = 0;
@@ -111,6 +156,15 @@ impl Connection {
         if self.inbox.len() < self.end + READ_CHUNK {
             self.inbox.resize(self.end + READ_CHUNK, 0);
         }
+    }
+
+    /// Reads one chunk into the inbox. Returns whether more may be
+    /// waiting, or an error if the connection is closed or broken.
+    fn read(&mut self) -> io::Result<bool> {
+        if self.tls.is_some() {
+            return self.read_tls();
+        }
+        self.make_room();
         loop {
             return match self
                 .stream
@@ -119,13 +173,49 @@ impl Connection {
                 Ok(0) => Err(ErrorKind::UnexpectedEof.into()),
                 Ok(n) => {
                     self.end += n;
-                    Ok(n)
+                    Ok(n == READ_CHUNK)
                 }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(0),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(false),
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => Err(err),
             };
         }
+    }
+
+    /// Reads one chunk of ciphertext, decrypts it, and moves the plaintext
+    /// into the inbox. Handshake replies wait in the session until the
+    /// next flush.
+    fn read_tls(&mut self) -> io::Result<bool> {
+        let Some(tls) = self.tls.as_mut() else {
+            return Ok(false);
+        };
+        let got = match tls.read_tls(&mut self.stream) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => n,
+            Err(err)
+                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::Interrupted =>
+            {
+                0
+            }
+            Err(err) => return Err(err),
+        };
+        // A bad record or a failed handshake ends the connection.
+        tls.process_new_packets()
+            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+        loop {
+            self.make_room();
+            let Some(tls) = self.tls.as_mut() else {
+                return Ok(false);
+            };
+            match tls.reader().read(&mut self.inbox[self.end..]) {
+                // The client closed the session cleanly.
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.end += n,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(got > 0)
     }
 
     /// The next complete frame in the inbox, taken out of it.
@@ -142,10 +232,19 @@ impl Connection {
     }
 }
 
-/// The TCP listener and its connections, for one worker.
-pub struct Tcp {
-    listener: TcpListener,
+/// A listening socket: plain TCP, or TLS with its configuration.
+struct Listener {
+    socket: TcpListener,
     local: SocketAddr,
+    tls: Option<Arc<ServerConfig>>,
+}
+
+/// The TCP and TLS listeners and their connections, for one worker.
+pub struct Tcp {
+    /// Plain TCP, under [`TCP_LISTENER`].
+    plain: Option<Listener>,
+    /// TLS, under [`TLS_LISTENER`].
+    tls: Option<Listener>,
     registry: Registry,
     connections: Vec<Option<Connection>>,
     free: Vec<usize>,
@@ -156,13 +255,30 @@ pub struct Tcp {
 }
 
 impl Tcp {
-    /// Registers `listener` with `registry` under [`TCP_LISTENER`].
-    pub fn new(mut listener: TcpListener, registry: Registry) -> io::Result<Self> {
-        let local = listener.local_addr()?;
-        registry.register(&mut listener, TCP_LISTENER, Interest::READABLE)?;
+    /// Registers the listeners with `registry`: `plain` under
+    /// [`TCP_LISTENER`], `tls` under [`TLS_LISTENER`].
+    pub fn new(
+        plain: Option<TcpListener>,
+        tls: Option<(TcpListener, Arc<ServerConfig>)>,
+        registry: Registry,
+    ) -> io::Result<Self> {
+        let listen = |mut socket: TcpListener, token, tls| -> io::Result<Listener> {
+            registry.register(&mut socket, token, Interest::READABLE)?;
+            Ok(Listener {
+                local: socket.local_addr()?,
+                socket,
+                tls,
+            })
+        };
+        let plain = plain
+            .map(|socket| listen(socket, TCP_LISTENER, None))
+            .transpose()?;
+        let tls = tls
+            .map(|(socket, config)| listen(socket, TLS_LISTENER, Some(config)))
+            .transpose()?;
         Ok(Self {
-            listener,
-            local,
+            plain,
+            tls,
             registry,
             connections: Vec::new(),
             free: Vec::new(),
@@ -171,11 +287,20 @@ impl Tcp {
         })
     }
 
-    /// Accepts waiting connections, up to [`ACCEPTS_PER_TURN`]. Returns
-    /// whether more may be waiting.
-    pub fn accept(&mut self) -> bool {
+    /// Accepts connections waiting on the listener behind `token`
+    /// ([`TCP_LISTENER`] or [`TLS_LISTENER`]), up to [`ACCEPTS_PER_TURN`].
+    /// Returns whether more may be waiting.
+    pub fn accept(&mut self, token: Token) -> bool {
+        let listener = if token == TLS_LISTENER {
+            self.tls.as_ref()
+        } else {
+            self.plain.as_ref()
+        };
+        let Some(listener) = listener else {
+            return false;
+        };
         for _ in 0..ACCEPTS_PER_TURN {
-            let (mut stream, client) = match self.listener.accept() {
+            let (mut stream, client) = match listener.socket.accept() {
                 Ok(accepted) => accepted,
                 Err(err) if err.kind() == ErrorKind::WouldBlock => return false,
                 Err(err) => {
@@ -199,11 +324,25 @@ impl Tcp {
                 self.free.push(index);
                 continue;
             }
+            let tls = match &listener.tls {
+                Some(config) => match ServerConnection::new(Arc::clone(config)) {
+                    Ok(session) => Some(Box::new(session)),
+                    Err(err) => {
+                        eprintln!("tls session failed: {err}");
+                        let _ = self.registry.deregister(&mut stream);
+                        self.free.push(index);
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let connection = Connection {
                 stream,
+                tls,
                 tuple: FiveTuple {
                     client,
-                    server: self.local,
+                    server: listener.local,
+                    // TLS runs over TCP: to TURN it is the same transport.
                     transport: Transport::Tcp,
                 },
                 inbox: Vec::new(),
@@ -231,11 +370,10 @@ impl Tcp {
             return false; // closed since it was queued
         };
         let read = connection.flush().and_then(|()| connection.read());
-        let Ok(n) = read else {
+        let Ok(more) = read else {
             self.close(index, server);
             return false;
         };
-        let more = n == READ_CHUNK;
 
         let tuple = connection.tuple;
         loop {
@@ -348,9 +486,21 @@ mod tests {
     /// Starts a worker with UDP and TCP on 127.0.0.1 and returns their
     /// address. The worker runs until the test process ends.
     fn start_worker() -> SocketAddr {
+        start_worker_with_tls().0
+    }
+
+    /// Like `start_worker`, with TLS too; returns the TLS address second.
+    fn start_worker_with_tls() -> (SocketAddr, SocketAddr) {
         let udp = mio::net::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = udp.local_addr().unwrap();
         let tcp = mio::net::TcpListener::bind(addr).unwrap();
+        let tls = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let tls_addr = tls.local_addr().unwrap();
+        let tls_config = crate::tls_config(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/localhost-cert.pem"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/localhost-key.pem"),
+        )
+        .unwrap();
         std::thread::spawn(move || {
             let ip = IpAddr::from([127, 0, 0, 1]);
             let config = Config {
@@ -360,9 +510,43 @@ mod tests {
                 external_ip: ip,
                 lifetimes: Lifetimes::RFC,
             };
-            crate::worker::run(udp, Some(tcp), &config, b"nonce secret", 64 * 1024, None)
+            crate::worker::run(
+                udp,
+                Some(tcp),
+                Some((tls, tls_config)),
+                &config,
+                b"nonce secret",
+                64 * 1024,
+                None,
+            )
         });
-        addr
+        (addr, tls_addr)
+    }
+
+    /// A TLS client trusting only the test CA.
+    fn connect_tls(
+        addr: SocketAddr,
+    ) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+        use rustls_pki_types::CertificateDer;
+        use rustls_pki_types::pem::PemObject;
+
+        let ca = CertificateDer::from_pem_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/ca-cert.pem"
+        ))
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let name = "localhost".try_into().unwrap();
+        let session = rustls::ClientConnection::new(std::sync::Arc::new(config), name).unwrap();
+        rustls::StreamOwned::new(session, connect(addr))
     }
 
     fn connect(addr: SocketAddr) -> std::net::TcpStream {
@@ -374,7 +558,7 @@ mod tests {
     }
 
     /// Reads one frame from the stream: header first, then the rest.
-    fn read_frame(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    fn read_frame(stream: &mut impl Read) -> Vec<u8> {
         let mut frame = vec![0u8; 4];
         stream.read_exact(&mut frame).unwrap();
         let len = super::frame_len(&frame).unwrap().unwrap();
@@ -393,7 +577,7 @@ mod tests {
 
     /// Allocates over `stream` and binds channel 0x4000 to `peer`;
     /// returns the relayed address.
-    fn allocate(stream: &mut std::net::TcpStream, peer: SocketAddr) -> SocketAddr {
+    fn allocate(stream: &mut (impl Read + Write), peer: SocketAddr) -> SocketAddr {
         let transport = |w: &mut MessageWriter<'_>| {
             w.add_attribute(REQUESTED_TRANSPORT, &requested_transport(PROTOCOL_UDP))
                 .unwrap();
@@ -477,11 +661,52 @@ mod tests {
 
     #[test]
     fn relays_both_ways_with_padded_channel_data() {
-        let addr = start_worker();
-        let mut stream = connect(addr);
+        relays_both_ways(&mut connect(start_worker()));
+    }
+
+    #[test]
+    fn relays_both_ways_over_tls() {
+        let (_, tls) = start_worker_with_tls();
+        relays_both_ways(&mut connect_tls(tls));
+    }
+
+    #[test]
+    fn answers_binding_over_tls() {
+        let (_, tls) = start_worker_with_tls();
+        let mut stream = connect_tls(tls);
+        stream.write_all(&request(Method::BINDING, |_| {})).unwrap();
+        let response = read_frame(&mut stream);
+        let response = Message::parse(&response).unwrap();
+        let mapped = response
+            .attribute(AttributeType::XOR_MAPPED_ADDRESS)
+            .unwrap();
+        assert_eq!(
+            decode_xor_address(mapped.value(), response.transaction_id()),
+            Ok(stream.get_ref().local_addr().unwrap())
+        );
+    }
+
+    #[test]
+    fn closes_plain_turn_sent_to_the_tls_port() {
+        let (_, tls) = start_worker_with_tls();
+        let mut stream = connect(tls);
+        stream.write_all(&request(Method::BINDING, |_| {})).unwrap();
+        let mut buf = [0u8; 64];
+        // The server cannot read it as TLS: it closes the connection,
+        // perhaps after a TLS alert (0x15), but never answers in STUN.
+        let n = stream.read(&mut buf).unwrap_or(0);
+        assert!(
+            n == 0 || buf[0] == 0x15,
+            "expected close or alert, got {:?}",
+            &buf[..n]
+        );
+    }
+
+    /// Allocates over `stream`, then sends data each way through the relay.
+    fn relays_both_ways(stream: &mut (impl Read + Write)) {
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let relayed = allocate(&mut stream, peer.local_addr().unwrap());
+        let relayed = allocate(stream, peer.local_addr().unwrap());
 
         // Client to peer: 5 bytes of data, padded with 3 on the stream.
         stream
@@ -497,7 +722,7 @@ mod tests {
         // Peer to client: arrives as ChannelData, padded to 8 bytes.
         peer.send_to(b"hey", relayed).unwrap();
         assert_eq!(
-            read_frame(&mut stream),
+            read_frame(stream),
             [0x40, 0x00, 0x00, 0x03, b'h', b'e', b'y', 0]
         );
     }

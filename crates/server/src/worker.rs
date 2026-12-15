@@ -8,6 +8,7 @@
 
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mio::net::{TcpListener, UdpSocket};
@@ -19,7 +20,7 @@ use crate::ready::ReadyQueue;
 use crate::relay::{self, Relays};
 use crate::server::{Config, Server};
 use crate::stats::{self, Report, ReportSlot};
-use crate::tcp::{self, TCP_LISTENER, Tcp};
+use crate::tcp::{self, TCP_LISTENER, TLS_LISTENER, Tcp};
 
 /// Identifies the UDP listening socket in readiness events. See
 /// `relay::token` for the other tokens.
@@ -36,8 +37,8 @@ const LISTENER_EVERY: usize = 16;
 /// How often expired allocations are cleaned up.
 const TICK: Duration = Duration::from_secs(1);
 
-/// Runs an event loop on `socket`, and on `tcp_listener` if there is
-/// one, until an unrecoverable error.
+/// Runs an event loop on `socket`, and on the TCP and TLS listeners
+/// there are, until an unrecoverable error.
 ///
 /// `nonce_secret` keys the nonces; `relay_buffer` is the buffer size for
 /// each relay socket. With a `report` slot, the worker publishes its
@@ -45,6 +46,7 @@ const TICK: Duration = Duration::from_secs(1);
 pub fn run(
     mut socket: UdpSocket,
     tcp_listener: Option<TcpListener>,
+    tls_listener: Option<(TcpListener, Arc<rustls::ServerConfig>)>,
     config: &Config,
     nonce_secret: &[u8],
     relay_buffer: usize,
@@ -57,9 +59,14 @@ pub fn run(
     let relays = Relays::new(config.relay_ip, poll.registry().try_clone()?, relay_buffer);
     let mut server = Server::new(config, nonce_secret, relays);
 
-    let tcp = match tcp_listener {
-        Some(listener) => Some(Tcp::new(listener, poll.registry().try_clone()?)?),
-        None => None,
+    let tcp = if tcp_listener.is_some() || tls_listener.is_some() {
+        Some(Tcp::new(
+            tcp_listener,
+            tls_listener,
+            poll.registry().try_clone()?,
+        )?)
+    } else {
+        None
     };
 
     let mut events = Events::with_capacity(EVENTS_CAPACITY);
@@ -148,7 +155,7 @@ fn pass(io: &mut Io, server: &mut Server, ready: &mut ReadyQueue, now: u64) {
         }
         let more = match token {
             LISTENER => io.listener_turn(server, now),
-            TCP_LISTENER => io.tcp.as_mut().is_some_and(Tcp::accept),
+            TCP_LISTENER | TLS_LISTENER => io.tcp.as_mut().is_some_and(|tcp| tcp.accept(token)),
             token => {
                 if let Some(index) = tcp::connection(token) {
                     match &mut io.tcp {

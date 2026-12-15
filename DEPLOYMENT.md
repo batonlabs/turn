@@ -9,6 +9,7 @@ getting what it asked for.
 |---|---|---|
 | 3478 | UDP | STUN and TURN requests, and ChannelData from clients |
 | 3478 | TCP | The same over TCP, for networks that block UDP (`--no-tcp` turns it off) |
+| 443 | TCP | TURN over TLS with `--tls-listen`, for networks that only let HTTPS through |
 | 49152–65535 | UDP | Relay sockets, one per allocation, where peers send |
 
 Open both in the firewall. Relay ports are picked at random from the range;
@@ -53,6 +54,24 @@ EnvironmentFile=/etc/turn-server/env      # TURN_SECRET=...
 LimitNOFILE=1048576
 Restart=always
 ```
+
+### TLS on 443
+
+Some networks only let HTTPS through. TURN over TLS on port 443 gets
+through those, at the cost of a TCP connection and encryption:
+
+```sh
+TURN_SECRET=change-me turn-server --listen 0.0.0.0:3478 --relay-ip 203.0.113.10 \
+  --tls-listen 0.0.0.0:443 --cert /etc/turn-server/fullchain.pem --key /etc/turn-server/privkey.pem
+```
+
+The certificate must be valid for the name clients use in their
+`turns:` URL, from a CA browsers trust; Let's Encrypt works. `--cert` is
+the full chain, leaf first. TLS 1.2 and 1.3 are offered, with the
+hybrid post-quantum key exchange browsers now use. Binding port 443
+needs root or `CAP_NET_BIND_SERVICE` (`AmbientCapabilities=CAP_NET_BIND_SERVICE`
+in the systemd unit). The certificate is read at startup: restart the
+server after renewing it.
 
 ## Kernel settings
 

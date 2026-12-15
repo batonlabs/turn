@@ -18,6 +18,8 @@ workspace = true
 [dependencies]
 getrandom = "0.4.4"
 mio = { version = "1.2.6", features = ["net", "os-poll"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 stun = { package = "batonlabs-stun", path = "../stun" }
 turn = { package = "batonlabs-turn", path = "../turn" }

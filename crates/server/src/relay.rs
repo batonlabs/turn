@@ -176,16 +176,16 @@ impl Relays {
 
 /// The event token of relay socket `slot`.
 ///
-/// Tokens are laid out so a run queue indexed by token stays small: 0
-/// and 1 are the UDP and TCP listeners, even tokens from 2 are relay
-/// sockets, odd ones from 3 are TCP connections.
+/// Tokens are laid out so a run queue indexed by token stays small: 0,
+/// 1 and 2 are the UDP, TCP and TLS listeners, even tokens from 4 are
+/// relay sockets, odd ones from 5 are TCP and TLS connections.
 pub fn token(slot: usize) -> Token {
-    Token(2 + 2 * slot)
+    Token(4 + 2 * slot)
 }
 
 /// The relay socket slot behind `token`, if it is a relay socket's.
 pub fn slot(token: Token) -> Option<usize> {
-    (token.0 >= 2 && token.0.is_multiple_of(2)).then(|| (token.0 - 2) / 2)
+    (token.0 >= 4 && token.0.is_multiple_of(2)).then(|| (token.0 - 4) / 2)
 }
 
 /// A uniformly random port from 49152 to 65535.
@@ -225,15 +225,17 @@ mod tests {
 
     #[test]
     fn tokens_interleave_with_tcp_connections() {
-        assert_eq!(token(0), Token(2));
-        assert_eq!(token(5), Token(12));
-        assert_eq!(slot(Token(12)), Some(5));
-        // 0 and 1 are the listeners, odd tokens are TCP connections.
-        assert_eq!(slot(Token(0)), None);
-        assert_eq!(slot(Token(1)), None);
-        assert_eq!(slot(Token(7)), None);
-        assert_eq!(crate::tcp::connection(Token(7)), Some(2));
-        assert_eq!(crate::tcp::connection(Token(12)), None);
+        assert_eq!(token(0), Token(4));
+        assert_eq!(token(5), Token(14));
+        assert_eq!(slot(Token(14)), Some(5));
+        // 0 to 2 are the listeners, odd tokens are connections.
+        for listener in 0..4 {
+            assert_eq!(slot(Token(listener)), None);
+            assert_eq!(crate::tcp::connection(Token(listener)), None);
+        }
+        assert_eq!(slot(Token(9)), None);
+        assert_eq!(crate::tcp::connection(Token(9)), Some(2));
+        assert_eq!(crate::tcp::connection(Token(14)), None);
     }
 
     #[test]
