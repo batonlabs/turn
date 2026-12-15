@@ -25,6 +25,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "batonlabs-turn-bench"
+version = "0.0.0"
+dependencies = [
+ "batonlabs-stun",
+ "batonlabs-turn",
+ "mio",
+ "socket2",
+]
+
+[[package]]
 name = "batonlabs-turn-server"
 version = "0.0.0"
 dependencies = [

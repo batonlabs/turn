@@ -1,0 +1,18 @@
+[package]
+name = "batonlabs-turn-bench"
+version = "0.0.0"
+description = "Load generators for benchmarking TURN servers"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+mio = { version = "1.2.6", features = ["net", "os-poll"] }
+socket2 = "0.6.7"
+stun = { package = "batonlabs-stun", path = "../stun" }
+turn = { package = "batonlabs-turn", path = "../turn" }
