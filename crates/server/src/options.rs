@@ -43,6 +43,7 @@ const DEFAULT_RELAY_BUFFER: usize = 512 * 1024;
 pub struct Options {
     /// UDP, and TCP unless turned off, listen here.
     pub listen: SocketAddr,
+    /// Receive and send buffer of each listening socket, in bytes.
     pub listener_buffer: usize,
     /// Print counters once a second.
     pub stats: bool,
@@ -52,14 +53,18 @@ pub struct Options {
     pub tcp: bool,
     /// Also listen for TURN over TLS.
     pub tls: Option<Tls>,
+    /// What every worker needs: realm, secret, relay addresses and ports.
     pub config: Config,
 }
 
 /// Where to listen for TLS, with which certificate chain and key.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Tls {
+    /// TLS listens here.
     pub listen: SocketAddr,
+    /// PEM file with the certificate chain, leaf first.
     pub cert: String,
+    /// PEM file with the private key.
     pub key: String,
 }
 
