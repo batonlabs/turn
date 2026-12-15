@@ -63,6 +63,10 @@ shared secret the load generator signs credentials with (default
 `bench-secret`), and `BENCH_USER_PREFIX` goes in front of each username for
 servers that expect more in it.
 
+`SERVER_CORES` and `LOAD_CORES` choose the cores for the server and the
+load generator (default `0` and `2-9`), and `SERVER_ARGS` passes extra flags
+to Baton, such as `--threads 4`.
+
 | Server | Setup | `SERVER_CMD` |
 |---|---|---|
 | coturn | `apt-get install coturn` | `turnserver -c crates/bench/servers/coturn.conf` |
@@ -79,7 +83,7 @@ cores 2–9. For every rate it prints:
 
 | Field | Meaning |
 |---|---|
-| server CPU | Share of its one core, over 5 steady seconds |
+| server CPU | Over 5 steady seconds; 100% is one full core |
 | offered / delivered | Datagrams per second the load generator sent and received, after a second of warm-up |
 | kernel drops | Datagrams the kernel dropped because a receive buffer was full, anywhere on the machine |
 | Binding answered in (`multi`) | Round trip of a Binding request sent every 10 ms. Binding is handled where every client request is, so this shows whether the server keeps answering clients under load |
@@ -116,6 +120,16 @@ is multi-threaded and would normally use every core: these numbers compare
 | One allocation, 300k pps | no loss, about 62% CPU |
 | 1000 allocations, 200k pps total | no loss, 80% CPU; Binding answered in p50 0.04 ms |
 | 1000 allocations, 1.2M pps offered (3x overload) | relays 700–740k pps by its own count; Binding answered in p50 0.4 ms, p99 under 3 ms |
+
+Across cores (1000 allocations, 1.2M pps offered, counted by the server):
+
+| Workers | Peers to clients | Clients to peers | CPU |
+|---|---|---|---|
+| 1 | ~650k pps | ~590k pps | 100% |
+| 2 | ~980k pps | ~930k pps | 196–198% |
+| 4 | all 1.2M offered | all 1.2M offered | 351–373% |
+
+With four workers the load generator, left with six cores, is the limit.
 
 What each optimization did:
 
