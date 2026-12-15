@@ -17,7 +17,7 @@ use crate::batch::{self, MAX_DATAGRAM, RecvBatch, SendBatch};
 use crate::ready::ReadyQueue;
 use crate::relay::Relays;
 use crate::server::{Config, Server};
-use crate::stats;
+use crate::stats::{self, Report, ReportSlot};
 
 /// Identifies the listening socket in readiness events. Relay sockets
 /// use tokens from 1 up.
@@ -37,14 +37,14 @@ const TICK: Duration = Duration::from_secs(1);
 /// Runs an event loop on `socket` until an unrecoverable error.
 ///
 /// `nonce_secret` keys the nonces; `relay_buffer` is the buffer size for
-/// each relay socket; with `stats`, a line of counters is printed once a
-/// second.
+/// each relay socket. With a `report` slot, the worker publishes its
+/// counters there once a second, for the `--stats` line.
 pub fn run(
     mut socket: UdpSocket,
     config: &Config,
     nonce_secret: &[u8],
     relay_buffer: usize,
-    stats: bool,
+    report: Option<&ReportSlot>,
 ) -> io::Result<()> {
     let local = socket.local_addr()?;
     let mut poll = Poll::new()?;
@@ -62,7 +62,8 @@ pub fn run(
         response: [0u8; MAX_DATAGRAM],
     };
     let mut last_expire = 0;
-    let mut stats_line = stats.then(|| StatsLine::new(&server, unix_now()));
+    // The longest pass since the last report.
+    let mut longest_pass = Duration::ZERO;
     // Sockets that may still have datagrams after their last turn.
     let mut ready = ReadyQueue::default();
     loop {
@@ -86,56 +87,21 @@ pub fn run(
         }
 
         pass(&mut io, &mut server, &mut ready, now);
-        if let Some(line) = &mut stats_line {
-            line.pass(pass_started.elapsed());
-        }
+        longest_pass = longest_pass.max(pass_started.elapsed());
 
         if now != last_expire {
             server.expire(now);
             last_expire = now;
-            if let Some(line) = &mut stats_line {
-                line.print(&server, now);
+            if let Some(slot) = report {
+                Report::publish(
+                    slot.get(),
+                    server.stats(),
+                    server.allocation_count(),
+                    longest_pass,
+                );
+                longest_pass = Duration::ZERO;
             }
         }
-    }
-}
-
-/// The `--stats` line: counters since the last line, and the longest
-/// pass of the event loop in that time.
-struct StatsLine {
-    last: stats::Stats,
-    last_at: u64,
-    longest_pass: Duration,
-}
-
-impl StatsLine {
-    fn new(server: &Server, now: u64) -> Self {
-        Self {
-            last: server.stats(),
-            last_at: now,
-            longest_pass: Duration::ZERO,
-        }
-    }
-
-    /// Records how long one pass of the event loop took.
-    fn pass(&mut self, took: Duration) {
-        self.longest_pass = self.longest_pass.max(took);
-    }
-
-    /// Prints the change since the last line. It normally covers one
-    /// second, more if the loop was busy for longer.
-    fn print(&mut self, server: &Server, now: u64) {
-        let totals = server.stats();
-        eprintln!(
-            "stats ({} s): longest pass {:.2} ms  allocations {}  {}",
-            now - self.last_at,
-            self.longest_pass.as_secs_f64() * 1000.0,
-            server.allocation_count(),
-            totals.since(&self.last)
-        );
-        self.last = totals;
-        self.last_at = now;
-        self.longest_pass = Duration::ZERO;
     }
 }
 

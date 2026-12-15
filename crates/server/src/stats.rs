@@ -10,6 +10,8 @@
 //! them, are not visible here; see DEPLOYMENT.md for those.
 
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 /// Totals since the server started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +61,21 @@ impl Stats {
         }
     }
 
+    /// Adds every counter of `other` to this one.
+    pub fn add(&mut self, other: &Self) {
+        self.from_clients += other.from_clients;
+        self.to_peers += other.to_peers;
+        self.from_peers += other.from_peers;
+        self.to_clients += other.to_clients;
+        self.requests += other.requests;
+        self.no_allocation += other.no_allocation;
+        self.no_channel += other.no_channel;
+        self.no_permission += other.no_permission;
+        self.malformed += other.malformed;
+        self.send_full += other.send_full;
+        self.send_failed += other.send_failed;
+    }
+
     /// Adds the outcome of one flush of queued datagrams.
     pub fn add_sent(&mut self, sent: Sent, to_peers: bool) {
         if to_peers {
@@ -90,6 +107,56 @@ impl fmt::Display for Stats {
             self.send_full,
             self.send_failed
         )
+    }
+}
+
+/// What one worker publishes for the `--stats` line, about once a
+/// second. Each worker has its own, so the lock is never contended.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Report {
+    /// The worker's counters since it started.
+    pub stats: Stats,
+    /// Allocations the worker holds now.
+    pub allocations: usize,
+    /// The worker's longest event-loop pass since the line was printed.
+    pub longest_pass: Duration,
+}
+
+impl Report {
+    /// Updates the report from its worker.
+    pub fn publish(slot: &Mutex<Self>, stats: Stats, allocations: usize, pass: Duration) {
+        let mut report = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        report.stats = stats;
+        report.allocations = allocations;
+        report.longest_pass = report.longest_pass.max(pass);
+    }
+
+    /// Sums every worker's report, and starts their longest pass afresh.
+    pub fn take_total(slots: &[Mutex<Self>]) -> Self {
+        let mut total = Self::default();
+        for slot in slots {
+            let mut report = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            total.stats.add(&report.stats);
+            total.allocations += report.allocations;
+            total.longest_pass = total.longest_pass.max(report.longest_pass);
+            report.longest_pass = Duration::ZERO;
+        }
+        total
+    }
+}
+
+/// One worker's place among every worker's reports.
+pub struct ReportSlot {
+    /// Every worker's report, for the printer to sum.
+    pub reports: Arc<[Mutex<Report>]>,
+    /// Which one is this worker's.
+    pub index: usize,
+}
+
+impl ReportSlot {
+    /// This worker's report.
+    pub fn get(&self) -> &Mutex<Report> {
+        &self.reports[self.index]
     }
 }
 

@@ -5,11 +5,19 @@
 //!
 //! ```text
 //! TURN_SECRET=... turn-server [--listen ADDR] [--relay-ip IP] [--realm REALM]
-//!                              [--listener-buffer SIZE] [--relay-buffer SIZE] [--stats]
+//!                              [--listener-buffer SIZE] [--relay-buffer SIZE]
+//!                              [--threads N] [--stats]
 //! ```
 //!
 //! The shared secret is read from the environment, not the command
 //! line, where any user on the machine could see it with `ps`.
+//!
+//! The server runs one worker thread per core. Each opens its own
+//! listening socket on the same address with `SO_REUSEPORT`, and the
+//! kernel hashes each client's address to one of them, so a client's
+//! datagrams always reach the same worker. A worker owns its allocations
+//! and their relay sockets outright: nothing mutable is shared, so no
+//! locks are taken on the data path.
 
 mod batch;
 mod buffer;
@@ -21,12 +29,16 @@ mod worker;
 
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mio::net::UdpSocket;
+use socket2::{Domain, Protocol, Socket, Type};
 use turn::Lifetimes;
 
 use crate::buffer::{human, parse_size, set_buffers};
 use crate::server::Config;
+use crate::stats::{Report, ReportSlot};
 
 /// Default STUN/TURN port (RFC 8489, section 18.6).
 const DEFAULT_LISTEN: &str = "0.0.0.0:3478";
@@ -49,6 +61,8 @@ struct Options {
     relay_buffer: usize,
     /// Print counters once a second.
     stats: bool,
+    /// Worker threads, each with its own listening socket.
+    threads: usize,
     config: Config,
 }
 
@@ -58,14 +72,20 @@ fn main() -> io::Result<()> {
         listener_buffer,
         relay_buffer,
         stats,
+        threads,
         config,
     } = parse_args()?;
 
-    let socket = UdpSocket::bind(listen)?;
-    let local = socket.local_addr()?;
-    let granted = set_buffers(&socket, listener_buffer);
+    let listeners = bind_listeners(listen, threads)?;
+    let local = listeners[0].local_addr()?;
+    let granted = listeners
+        .iter()
+        .map(|socket| set_buffers(socket, listener_buffer))
+        .min()
+        .unwrap_or(0);
     eprintln!(
-        "listening on udp {local} (buffer {}), relaying on {}, realm {:?}",
+        "listening on udp {local} with {threads} worker{} (buffer {}), relaying on {}, realm {:?}",
+        if threads == 1 { "" } else { "s" },
         human(granted),
         config.relay_ip,
         config.realm
@@ -77,10 +97,84 @@ fn main() -> io::Result<()> {
             human(listener_buffer)
         );
     }
+    if threads > 1 && !cfg!(target_os = "linux") {
+        eprintln!(
+            "warning: only Linux spreads datagrams across SO_REUSEPORT sockets; \
+             elsewhere use --threads 1"
+        );
+    }
 
+    // One nonce key for every worker, so a nonce issued by one is valid on
+    // all of them.
     let mut nonce_secret = [0u8; 32];
     getrandom::fill(&mut nonce_secret).map_err(io::Error::other)?;
-    worker::run(socket, &config, &nonce_secret, relay_buffer, stats)
+    let config = Arc::new(config);
+    let reports: Arc<[Mutex<Report>]> = (0..threads).map(|_| Mutex::default()).collect();
+
+    for (i, socket) in listeners.into_iter().enumerate() {
+        let config = Arc::clone(&config);
+        let report = Arc::clone(&reports);
+        std::thread::Builder::new()
+            .name(format!("worker-{i}"))
+            .spawn(move || {
+                let slot = stats.then(|| ReportSlot {
+                    reports: report,
+                    index: i,
+                });
+                let result =
+                    worker::run(socket, &config, &nonce_secret, relay_buffer, slot.as_ref());
+                // A worker only returns on a fatal error. Its clients would
+                // go unanswered, so stop the whole server.
+                if let Err(err) = result {
+                    eprintln!("worker {i} failed: {err}");
+                }
+                std::process::exit(1);
+            })?;
+    }
+
+    if stats {
+        print_stats(&reports);
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Binds `threads` UDP sockets to `listen`, all with `SO_REUSEPORT`, so
+/// the kernel spreads clients across them. If `listen` has port 0, all
+/// share the port the first one got.
+fn bind_listeners(listen: SocketAddr, threads: usize) -> io::Result<Vec<UdpSocket>> {
+    let mut addr = listen;
+    let mut sockets = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_reuse_port(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        let socket = UdpSocket::from_std(socket.into());
+        addr = socket.local_addr()?;
+        sockets.push(socket);
+    }
+    Ok(sockets)
+}
+
+/// Prints one `--stats` line a second, summed over every worker.
+fn print_stats(reports: &[Mutex<Report>]) {
+    let mut last = Report::take_total(reports).stats;
+    let mut last_at = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let total = Report::take_total(reports);
+        eprintln!(
+            "stats ({:.1} s): longest pass {:.2} ms  allocations {}  {}",
+            last_at.elapsed().as_secs_f64(),
+            total.longest_pass.as_secs_f64() * 1000.0,
+            total.allocations,
+            total.stats.since(&last)
+        );
+        last = total.stats;
+        last_at = Instant::now();
+    }
 }
 
 /// Reads the listen address and settings from the command line and the
@@ -96,6 +190,7 @@ fn parse_args() -> io::Result<Options> {
     let size = |flag: &str, value: &str| {
         parse_size(value).ok_or_else(|| invalid(format!("{flag}: not a size: {value}")))
     };
+    let mut threads = default_threads();
     let mut args = std::env::args().skip(1);
     let mut stats = false;
     while let Some(flag) = args.next() {
@@ -112,6 +207,12 @@ fn parse_args() -> io::Result<Options> {
             "--realm" => realm = value,
             "--listener-buffer" => listener_buffer = size(&flag, &value)?,
             "--relay-buffer" => relay_buffer = size(&flag, &value)?,
+            "--threads" => {
+                threads =
+                    value.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
+                        invalid(format!("--threads: not a positive number: {value}"))
+                    })?;
+            }
             _ => return Err(invalid(format!("unknown flag {flag}"))),
         }
     }
@@ -140,6 +241,7 @@ fn parse_args() -> io::Result<Options> {
         listener_buffer,
         relay_buffer,
         stats,
+        threads,
         config: Config {
             realm,
             secret: secret.into_bytes(),
@@ -147,4 +249,14 @@ fn parse_args() -> io::Result<Options> {
             lifetimes: Lifetimes::RFC,
         },
     })
+}
+
+/// One worker per core on Linux. Elsewhere one: other kernels do not
+/// spread datagrams across `SO_REUSEPORT` sockets.
+fn default_threads() -> usize {
+    if cfg!(target_os = "linux") {
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+    } else {
+        1
+    }
 }
