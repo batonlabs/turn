@@ -1,0 +1,43 @@
+# turn-server configuration. Every key is optional; keys follow coturn's
+# turnserver.conf names. Flags on the command line override these, and
+# TURN_SECRET in the environment overrides static-auth-secret.
+#
+#   turn-server --config /etc/turn-server/turn-server.toml
+
+# REALM sent in authentication challenges.
+realm = "example.org"
+
+# TURN REST shared secret. Prefer TURN_SECRET in the environment, so the
+# secret stays out of files that get copied around.
+# static-auth-secret = "change-me"
+
+# UDP, and TCP unless no-tcp, listen here.
+listening-ip = "0.0.0.0"
+listening-port = 3478
+# no-tcp = true
+
+# Relay sockets bind to relay-ip. Behind 1:1 NAT (AWS, GCP, Oracle,
+# Azure) that is the private address, and external-ip the public one
+# clients are told.
+relay-ip = "10.0.0.5"
+# external-ip = "203.0.113.10"
+
+# Relay ports, chosen at random from this range. Open it in the firewall.
+min-port = 49152
+max-port = 65535
+
+# TURN over TLS on listening-ip at this port; 0 is off. cert is the full
+# chain, leaf first.
+tls-listening-port = 0
+# cert = "/etc/turn-server/fullchain.pem"
+# pkey = "/etc/turn-server/privkey.pem"
+
+# Worker threads; by default one per core on Linux.
+# threads = 4
+
+# Socket buffers: bytes, or "512K" / "8M". See DEPLOYMENT.md.
+listener-buffer = "8M"
+relay-buffer = "512K"
+
+# Print counters once a second.
+stats = false

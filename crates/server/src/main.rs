@@ -4,11 +4,11 @@
 //! UDP, authenticated with TURN REST credentials.
 //!
 //! ```text
-//! TURN_SECRET=... turn-server [--listen ADDR] [--relay-ip IP] [--external-ip IP] [--realm REALM]
-//!                              [--listener-buffer SIZE] [--relay-buffer SIZE]
-//!                              [--threads N] [--no-tcp] [--stats]
-//!                              [--tls-listen ADDR --cert PEM --key PEM]
+//! TURN_SECRET=... turn-server [--config FILE] [flags]
 //! ```
+//!
+//! Settings come from a TOML file with coturn's key names, overridden by
+//! flags (see `options`).
 //!
 //! The shared secret is read from the environment, not the command
 //! line, where any user on the machine could see it with `ps`.
@@ -27,6 +27,7 @@
 
 mod batch;
 mod buffer;
+mod options;
 mod ready;
 mod relay;
 mod server;
@@ -35,78 +36,51 @@ mod tcp;
 mod worker;
 
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mio::net::{TcpListener, UdpSocket};
 use socket2::{Domain, Protocol, Socket, Type};
-use turn::Lifetimes;
 
-use crate::buffer::{human, parse_size, set_buffers};
-use crate::server::Config;
+use crate::buffer::{human, set_buffers};
+use crate::options::{Options, Tls};
 use crate::stats::{Report, ReportSlot};
 
-/// Default STUN/TURN port (RFC 8489, section 18.6).
-const DEFAULT_LISTEN: &str = "0.0.0.0:3478";
-
-/// Default REALM.
-const DEFAULT_REALM: &str = "batonlabs";
-
-/// Default listener buffer. Every client's traffic arrives on the
-/// listener, so it absorbs everyone's bursts.
-const DEFAULT_LISTENER_BUFFER: usize = 8 * 1024 * 1024;
-
-/// Default relay socket buffer. A relay socket carries one allocation's
-/// peer traffic, so far less is enough, and there can be thousands.
-const DEFAULT_RELAY_BUFFER: usize = 512 * 1024;
-
-/// Everything read from the command line and environment.
-struct Options {
-    listen: SocketAddr,
-    listener_buffer: usize,
-    relay_buffer: usize,
-    /// Print counters once a second.
-    stats: bool,
-    /// Worker threads, each with its own listening socket.
-    threads: usize,
-    /// Also listen for TURN over TCP.
-    tcp: bool,
-    /// Also listen for TURN over TLS, on this address with this config.
-    tls: Option<(SocketAddr, Arc<rustls::ServerConfig>)>,
-    config: Config,
+fn main() {
+    // Errors as plain text, not Rust's debug form.
+    if let Err(err) = run() {
+        eprintln!("turn-server: {err}");
+        std::process::exit(1);
+    }
 }
 
-fn main() -> io::Result<()> {
+/// Starts the workers; returns only if starting fails.
+fn run() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let secret = std::env::var("TURN_SECRET").ok();
     let Options {
         listen,
         listener_buffer,
-        relay_buffer,
         stats,
         threads,
         tcp,
         tls,
         config,
-    } = parse_args()?;
+    } = options::parse(
+        &args,
+        secret,
+        |path| std::fs::read_to_string(path),
+        default_threads(),
+    )?;
+    let tls = match tls {
+        Some(Tls { listen, cert, key }) => Some((listen, tls_config(&cert, &key)?)),
+        None => None,
+    };
 
     let listeners = bind_listeners(listen, threads)?;
     let local = listeners[0].local_addr()?;
-    // TCP on the same address, the port the UDP sockets got included.
-    let tcp_listeners: Vec<Option<TcpListener>> = if tcp {
-        bind_tcp_listeners(local, threads)?
-            .into_iter()
-            .map(Some)
-            .collect()
-    } else {
-        (0..threads).map(|_| None).collect()
-    };
-    let tls_listeners: Vec<Option<(TcpListener, Arc<rustls::ServerConfig>)>> = match &tls {
-        Some((addr, tls_config)) => bind_tcp_listeners(*addr, threads)?
-            .into_iter()
-            .map(|listener| Some((listener, Arc::clone(tls_config))))
-            .collect(),
-        None => (0..threads).map(|_| None).collect(),
-    };
+    let (tcp_listeners, tls_listeners) = bind_stream_listeners(local, tcp, tls.as_ref(), threads)?;
     if let Some((addr, _)) = &tls {
         eprintln!("listening on tls {addr}");
     }
@@ -166,7 +140,6 @@ fn main() -> io::Result<()> {
                     tls_listener,
                     &config,
                     &nonce_secret,
-                    relay_buffer,
                     slot.as_ref(),
                 );
                 // A worker only returns on a fatal error. Its clients would
@@ -204,6 +177,36 @@ fn bind_listeners(listen: SocketAddr, threads: usize) -> io::Result<Vec<UdpSocke
     Ok(sockets)
 }
 
+/// TCP and TLS listening sockets for each worker: TCP on `local`, the
+/// UDP address, unless `tcp` is false; TLS if configured.
+#[allow(clippy::type_complexity)]
+fn bind_stream_listeners(
+    local: SocketAddr,
+    tcp: bool,
+    tls: Option<&(SocketAddr, Arc<rustls::ServerConfig>)>,
+    threads: usize,
+) -> io::Result<(
+    Vec<Option<TcpListener>>,
+    Vec<Option<(TcpListener, Arc<rustls::ServerConfig>)>>,
+)> {
+    let tcp_listeners = if tcp {
+        bind_tcp_listeners(local, threads)?
+            .into_iter()
+            .map(Some)
+            .collect()
+    } else {
+        (0..threads).map(|_| None).collect()
+    };
+    let tls_listeners = match tls {
+        Some((addr, config)) => bind_tcp_listeners(*addr, threads)?
+            .into_iter()
+            .map(|listener| Some((listener, Arc::clone(config))))
+            .collect(),
+        None => (0..threads).map(|_| None).collect(),
+    };
+    Ok((tcp_listeners, tls_listeners))
+}
+
 /// Binds `threads` TCP listening sockets to `addr`, all with
 /// `SO_REUSEPORT`, so the kernel spreads new connections across them.
 fn bind_tcp_listeners(addr: SocketAddr, threads: usize) -> io::Result<Vec<TcpListener>> {
@@ -238,116 +241,6 @@ fn print_stats(reports: &[Mutex<Report>]) {
         last = total.stats;
         last_at = Instant::now();
     }
-}
-
-/// Reads the listen address and settings from the command line and the
-/// environment.
-fn parse_args() -> io::Result<Options> {
-    let invalid = |message: String| io::Error::new(ErrorKind::InvalidInput, message);
-
-    let mut listen = DEFAULT_LISTEN.to_owned();
-    let mut relay_ip = None;
-    let mut external_ip = None;
-    let mut realm = DEFAULT_REALM.to_owned();
-    let mut listener_buffer = DEFAULT_LISTENER_BUFFER;
-    let mut relay_buffer = DEFAULT_RELAY_BUFFER;
-    let size = |flag: &str, value: &str| {
-        parse_size(value).ok_or_else(|| invalid(format!("{flag}: not a size: {value}")))
-    };
-    let mut threads = default_threads();
-    let (mut tls_listen, mut cert, mut key) = (None, None, None);
-    let mut args = std::env::args().skip(1);
-    let mut stats = false;
-    let mut tcp = true;
-    while let Some(flag) = args.next() {
-        match flag.as_str() {
-            "--stats" => {
-                stats = true;
-                continue;
-            }
-            "--no-tcp" => {
-                tcp = false;
-                continue;
-            }
-            _ => {}
-        }
-        let value = args
-            .next()
-            .ok_or_else(|| invalid(format!("{flag} needs a value")))?;
-        match flag.as_str() {
-            "--listen" => listen = value,
-            "--relay-ip" => relay_ip = Some(value),
-            "--external-ip" => external_ip = Some(value),
-            "--realm" => realm = value,
-            "--listener-buffer" => listener_buffer = size(&flag, &value)?,
-            "--relay-buffer" => relay_buffer = size(&flag, &value)?,
-            "--tls-listen" => tls_listen = Some(value),
-            "--cert" => cert = Some(value),
-            "--key" => key = Some(value),
-            "--threads" => {
-                threads =
-                    value.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
-                        invalid(format!("--threads: not a positive number: {value}"))
-                    })?;
-            }
-            _ => return Err(invalid(format!("unknown flag {flag}"))),
-        }
-    }
-
-    let listen: SocketAddr = listen
-        .parse()
-        .map_err(|err| invalid(format!("--listen: {err}")))?;
-    // Clients and peers must be told a concrete address. If we listen on
-    // all interfaces, which one that is cannot be guessed.
-    let relay_ip: IpAddr = match relay_ip {
-        Some(ip) => ip
-            .parse()
-            .map_err(|err| invalid(format!("--relay-ip: {err}")))?,
-        None if !listen.ip().is_unspecified() => listen.ip(),
-        None => {
-            return Err(invalid(
-                "--relay-ip is required when listening on all interfaces".into(),
-            ));
-        }
-    };
-    // Behind 1:1 NAT, clients must be told the public address instead.
-    let external_ip: IpAddr = match external_ip {
-        Some(ip) => ip
-            .parse()
-            .map_err(|err| invalid(format!("--external-ip: {err}")))?,
-        None => relay_ip,
-    };
-    let tls = match (tls_listen, cert, key) {
-        (None, None, None) => None,
-        (Some(addr), Some(cert), Some(key)) => {
-            let addr: SocketAddr = addr
-                .parse()
-                .map_err(|err| invalid(format!("--tls-listen: {err}")))?;
-            Some((addr, tls_config(&cert, &key)?))
-        }
-        _ => {
-            return Err(invalid("--tls-listen, --cert and --key go together".into()));
-        }
-    };
-    let secret = std::env::var("TURN_SECRET")
-        .map_err(|_| invalid("set TURN_SECRET to the TURN REST shared secret".into()))?;
-
-    Ok(Options {
-        listen,
-        listener_buffer,
-        relay_buffer,
-        stats,
-        threads,
-        tcp,
-        tls,
-        config: Config {
-            realm,
-            secret: secret.into_bytes(),
-            relay_ip,
-            external_ip,
-            lifetimes: Lifetimes::RFC,
-        },
-    })
 }
 
 /// The TLS server configuration: the certificate chain and private key in

@@ -509,6 +509,8 @@ mod tests {
                 relay_ip: ip,
                 external_ip: ip,
                 lifetimes: Lifetimes::RFC,
+                relay_buffer: 64 * 1024,
+                relay_ports: crate::relay::DEFAULT_PORTS,
             };
             crate::worker::run(
                 udp,
@@ -516,7 +518,6 @@ mod tests {
                 Some((tls, tls_config)),
                 &config,
                 b"nonce secret",
-                64 * 1024,
                 None,
             )
         });

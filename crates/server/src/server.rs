@@ -73,6 +73,10 @@ pub struct Config {
     pub external_ip: IpAddr,
     /// Allocation lifetimes.
     pub lifetimes: Lifetimes,
+    /// Receive and send buffer of each relay socket.
+    pub relay_buffer: usize,
+    /// Ports relay sockets are bound on.
+    pub relay_ports: std::ops::RangeInclusive<u16>,
 }
 
 /// Everything one event loop needs to answer requests.
@@ -774,13 +778,20 @@ mod tests {
     fn server() -> (Poll, Server) {
         let poll = Poll::new().unwrap();
         let ip = IpAddr::from([127, 0, 0, 1]);
-        let relays = Relays::new(ip, poll.registry().try_clone().unwrap(), 64 * 1024);
+        let relays = Relays::new(
+            ip,
+            poll.registry().try_clone().unwrap(),
+            64 * 1024,
+            crate::relay::DEFAULT_PORTS,
+        );
         let config = Config {
             realm: REALM.to_owned(),
             secret: SECRET.to_vec(),
             relay_ip: ip,
             external_ip: ip,
             lifetimes: Lifetimes::RFC,
+            relay_buffer: 64 * 1024,
+            relay_ports: crate::relay::DEFAULT_PORTS,
         };
         (poll, Server::new(&config, b"nonce secret", relays))
     }
@@ -1410,13 +1421,20 @@ mod tests {
     fn server_behind_nat() -> (Poll, Server) {
         let poll = Poll::new().unwrap();
         let ip = IpAddr::from([127, 0, 0, 1]);
-        let relays = Relays::new(ip, poll.registry().try_clone().unwrap(), 64 * 1024);
+        let relays = Relays::new(
+            ip,
+            poll.registry().try_clone().unwrap(),
+            64 * 1024,
+            crate::relay::DEFAULT_PORTS,
+        );
         let config = Config {
             realm: REALM.to_owned(),
             secret: SECRET.to_vec(),
             relay_ip: ip,
             external_ip: IpAddr::from(EXTERNAL),
             lifetimes: Lifetimes::RFC,
+            relay_buffer: 64 * 1024,
+            relay_ports: crate::relay::DEFAULT_PORTS,
         };
         (poll, Server::new(&config, b"nonce secret", relays))
     }

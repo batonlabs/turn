@@ -45,6 +45,10 @@ address; the server recognizes it and delivers locally instead of sending
 out through the provider's NAT and back, which many providers do not
 support.
 
+The same settings can live in a file, `--config /etc/turn-server/turn-server.toml`;
+see `turn-server.example.toml`. Its keys follow coturn's `turnserver.conf`
+names, so a coturn setup carries over, and flags override the file.
+
 A systemd unit:
 
 ```ini

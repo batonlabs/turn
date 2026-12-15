@@ -40,8 +40,7 @@ const TICK: Duration = Duration::from_secs(1);
 /// Runs an event loop on `socket`, and on the TCP and TLS listeners
 /// there are, until an unrecoverable error.
 ///
-/// `nonce_secret` keys the nonces; `relay_buffer` is the buffer size for
-/// each relay socket. With a `report` slot, the worker publishes its
+/// `nonce_secret` keys the nonces. With a `report` slot, the worker publishes its
 /// counters there once a second, for the `--stats` line.
 pub fn run(
     mut socket: UdpSocket,
@@ -49,14 +48,18 @@ pub fn run(
     tls_listener: Option<(TcpListener, Arc<rustls::ServerConfig>)>,
     config: &Config,
     nonce_secret: &[u8],
-    relay_buffer: usize,
     report: Option<&ReportSlot>,
 ) -> io::Result<()> {
     let local = socket.local_addr()?;
     let mut poll = Poll::new()?;
     poll.registry()
         .register(&mut socket, LISTENER, Interest::READABLE)?;
-    let relays = Relays::new(config.relay_ip, poll.registry().try_clone()?, relay_buffer);
+    let relays = Relays::new(
+        config.relay_ip,
+        poll.registry().try_clone()?,
+        config.relay_buffer,
+        config.relay_ports.clone(),
+    );
     let mut server = Server::new(config, nonce_secret, relays);
 
     let tcp = if tcp_listener.is_some() || tls_listener.is_some() {

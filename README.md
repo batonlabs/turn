@@ -25,11 +25,16 @@ TURN_SECRET=change-me cargo run --release -p batonlabs-turn-server -- --listen 1
 TURN_SECRET=change-me cargo run --release -p batonlabs-turn-server -- --relay-ip 203.0.113.10
 ```
 
+Settings can also come from a TOML file with coturn's key names, which
+flags override: `turn-server --config turn-server.toml`. See
+[`turn-server.example.toml`](turn-server.example.toml).
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `TURN_SECRET` (env) | required | Shared secret for [TURN REST credentials](https://datatracker.ietf.org/doc/html/draft-uberti-behave-turn-rest-00). Kept out of argv so `ps` cannot show it |
 | `--listen` | `0.0.0.0:3478` | UDP address for STUN/TURN requests |
 | `--relay-ip` | the listen IP | Address relay sockets bind on |
+| `--min-port`, `--max-port` | `49152`, `65535` | Range relay ports are chosen from |
 | `--external-ip` | the relay IP | Address clients are told, for hosts behind 1:1 NAT (AWS, GCP, Oracle) |
 | `--realm` | `batonlabs` | REALM sent in authentication challenges |
 | `--listener-buffer` | `8M` | Receive and send buffer of the listening socket |

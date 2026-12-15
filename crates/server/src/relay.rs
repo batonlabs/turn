@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::RangeInclusive;
 
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
@@ -17,12 +18,9 @@ use crate::batch::SendBatch;
 use crate::buffer::{human, set_buffers};
 use crate::stats::Sent;
 
-/// First port handed out: the start of the dynamic range (RFC 8656,
-/// section 7.2, recommends 49152 to 65535).
-const PORT_MIN: u16 = 49152;
-
-/// How many ports are in 49152 to 65535.
-const PORT_COUNT: u16 = 16384;
+/// The default relay ports: the dynamic range, as RFC 8656 (section
+/// 7.2) recommends.
+pub const DEFAULT_PORTS: RangeInclusive<u16> = 49152..=65535;
 
 /// Random ports tried before giving up. With most ports free, the first
 /// try almost always works; this bounds the work when nearly full.
@@ -41,6 +39,8 @@ pub struct Relays {
     by_addr: HashMap<SocketAddr, usize>,
     /// Receive and send buffer size asked for on each socket.
     buffer: usize,
+    /// Ports relay sockets are bound on, chosen at random.
+    ports: RangeInclusive<u16>,
     /// Set once the kernel has capped a relay buffer, so that is logged
     /// once rather than for every allocation.
     warned: bool,
@@ -55,10 +55,11 @@ pub struct Relays {
 impl Relays {
     /// No sockets yet. New ones are bound on `ip`, given `buffer`-byte
     /// receive and send buffers, and registered with `registry`.
-    pub fn new(ip: IpAddr, registry: Registry, buffer: usize) -> Self {
+    pub fn new(ip: IpAddr, registry: Registry, buffer: usize, ports: RangeInclusive<u16>) -> Self {
         Self {
             ip,
             registry,
+            ports,
             slots: Vec::new(),
             free: Vec::new(),
             by_addr: HashMap::new(),
@@ -81,11 +82,12 @@ impl Relays {
     /// binding or registering fails for another reason.
     pub fn open(&mut self) -> io::Result<SocketAddr> {
         for _ in 0..PORT_ATTEMPTS {
-            let mut socket = match UdpSocket::bind(SocketAddr::new(self.ip, random_port()?)) {
-                Ok(socket) => socket,
-                Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
-                Err(err) => return Err(err),
-            };
+            let mut socket =
+                match UdpSocket::bind(SocketAddr::new(self.ip, random_port(&self.ports)?)) {
+                    Ok(socket) => socket,
+                    Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
+                    Err(err) => return Err(err),
+                };
             let addr = socket.local_addr()?;
             let granted = set_buffers(&socket, self.buffer);
             if granted < self.buffer && !self.warned {
@@ -189,11 +191,14 @@ pub fn slot(token: Token) -> Option<usize> {
 }
 
 /// A uniformly random port from 49152 to 65535.
-fn random_port() -> io::Result<u16> {
-    let mut bytes = [0u8; 2];
+fn random_port(ports: &RangeInclusive<u16>) -> io::Result<u16> {
+    let mut bytes = [0u8; 4];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-    // 16384 divides 65536, so the remainder is uniform.
-    Ok(PORT_MIN + u16::from_be_bytes(bytes) % PORT_COUNT)
+    let count = u32::from(*ports.end()) - u32::from(*ports.start()) + 1;
+    // At most 65536 ports: the remainder of a 32-bit random number is
+    // uniform to within one part in 65536.
+    let offset = u32::from_be_bytes(bytes) % count;
+    Ok(*ports.start() + u16::try_from(offset).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -206,7 +211,12 @@ mod tests {
         let registry = poll.registry().try_clone().unwrap();
         (
             poll,
-            Relays::new(IpAddr::from([127, 0, 0, 1]), registry, 64 * 1024),
+            Relays::new(
+                IpAddr::from([127, 0, 0, 1]),
+                registry,
+                64 * 1024,
+                DEFAULT_PORTS,
+            ),
         )
     }
 
@@ -218,7 +228,7 @@ mod tests {
         assert_ne!(a, b);
         for addr in [a, b] {
             assert_eq!(addr.ip(), IpAddr::from([127, 0, 0, 1]));
-            assert!(addr.port() >= PORT_MIN);
+            assert!(DEFAULT_PORTS.contains(&addr.port()));
         }
         assert_eq!(relays.len(), 2);
     }
@@ -236,6 +246,15 @@ mod tests {
         assert_eq!(slot(Token(9)), None);
         assert_eq!(crate::tcp::connection(Token(9)), Some(2));
         assert_eq!(crate::tcp::connection(Token(14)), None);
+    }
+
+    #[test]
+    fn random_ports_stay_in_the_range() {
+        for _ in 0..1000 {
+            assert!((40000..=40003).contains(&random_port(&(40000..=40003)).unwrap()));
+        }
+        assert_eq!(random_port(&(5000..=5000)).unwrap(), 5000);
+        assert!(random_port(&(0..=65535)).is_ok());
     }
 
     #[test]
