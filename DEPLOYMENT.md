@@ -1,6 +1,6 @@
-# Deploying turn-server
+# Deploying Baton
 
-What a Linux host needs to run `turn-server` well, and how to check it is
+What a Linux host needs to run Baton (the `turn-server` binary) well, and how to check it is
 getting what it asked for.
 
 ## Ports

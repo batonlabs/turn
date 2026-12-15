@@ -2,7 +2,7 @@
 
 Load generators for benchmarking TURN servers over UDP, and the scripts
 that run them. They drive any TURN server that accepts TURN REST
-(shared-secret) credentials, not just turn-server.
+(shared-secret) credentials, not just Baton.
 
 | Tool | Measures |
 |---|---|
@@ -57,7 +57,7 @@ without it.
 
 ## Benchmarking other servers
 
-`SERVER_CMD` replaces turn-server with any command that serves TURN over
+`SERVER_CMD` replaces Baton with any command that serves TURN over
 UDP on `127.0.0.1:3478`, started on the same pinned core. `SECRET` sets the
 shared secret the load generator signs credentials with (default
 `bench-secret`), and `BENCH_USER_PREFIX` goes in front of each username for
@@ -69,7 +69,7 @@ servers that expect more in it.
 | Pion | build `servers/pion/main.go` (instructions inside) | `pion-bench-rest -public-ip 127.0.0.1 -authSecret bench-secret -realm batonlabs` |
 | turn-rs | build with `--no-default-features --features udp` | `turn-server --config crates/bench/servers/turn-rs.toml` |
 
-Each is configured like turn-server: plain UDP only, shared-secret
+Each is configured like Baton: plain UDP only, shared-secret
 credentials, relaying on loopback, logging off.
 
 ## Reading the output
@@ -83,9 +83,9 @@ cores 2–9. For every rate it prints:
 | offered / delivered | Datagrams per second the load generator sent and received, after a second of warm-up |
 | kernel drops | Datagrams the kernel dropped because a receive buffer was full, anywhere on the machine |
 | Binding answered in (`multi`) | Round trip of a Binding request sent every 10 ms. Binding is handled where every client request is, so this shows whether the server keeps answering clients under load |
-| server `--stats` (`multi`, turn-server only) | The server's own counts each way, drops by reason, and its longest event-loop pass |
+| server `--stats` (`multi`, Baton only) | The server's own counts each way, drops by reason, and its longest event-loop pass |
 
-When "delivered" and turn-server's own `peers->clients` count disagree,
+When "delivered" and Baton's own `peers->clients` count disagree,
 believe the server: past about 400k pps the load generator's receivers fall
 behind and drop datagrams themselves.
 
@@ -104,11 +104,11 @@ behind and drop datagrams themselves.
 each server pinned to one core, 1200-byte payloads, December 2026.
 
 Docker's VM distorts absolute numbers, so compare runs on the same setup
-rather than against other machines. Every server here except turn-server
+rather than against other machines. Every server here except Baton
 is multi-threaded and would normally use every core: these numbers compare
 **efficiency per core**, not a machine's total capacity.
 
-### turn-server
+### Baton
 
 | Shape | Result |
 |---|---|
@@ -132,7 +132,7 @@ turn-rs at 3397d0b (5.0.0-alpha.1).
 
 **Client and an outside peer** (`single out` / `single in`):
 
-| | turn-server | coturn | Pion | turn-rs |
+| | Baton | coturn | Pion | turn-rs |
 |---|---|---|---|---|
 | Flat out, client to peer | **1.08M pps** | 720k | 446k | not supported |
 | Flat out, peer to client | **1.04M pps** | 633k | 490k | not supported |
@@ -141,14 +141,14 @@ turn-rs at 3397d0b (5.0.0-alpha.1).
 **Two clients of the same server** (`single pair`), where every packet
 takes both relay legs on one server:
 
-| | turn-server | coturn | Pion | turn-rs |
+| | Baton | coturn | Pion | turn-rs |
 |---|---|---|---|---|
 | Flat out | **567k pps** | 114k | 7.9k | 280–295k |
 | 300k pps: CPU, loss | 96%, **0%** | 100%, 2.2% | 99%, 1.8% | 90%, 10.5% (2.0% with larger kernel buffers) |
 
 **Many allocations** (`multi in`, 1000 allocations):
 
-| | turn-server | coturn | Pion |
+| | Baton | coturn | Pion |
 |---|---|---|---|
 | 200k pps total: CPU | **80%** | 98% | 98% |
 | Binding answered at that load, p50 / p99 | **0.04 / 1.4 ms** | 0.10 / 2.1 ms | 2.1 / 17.8 ms |
@@ -171,4 +171,4 @@ Notes:
   were still lost inside the server.
 - Throughput under overload is left out of the `multi` table: past about
   400k pps the load generator's receivers drop datagrams themselves, and
-  only turn-server reports its own count.
+  only Baton reports its own count.
