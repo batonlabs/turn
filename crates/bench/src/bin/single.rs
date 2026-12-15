@@ -1,11 +1,17 @@
 //! One allocation, one stream: how fast can a single allocation go?
 //!
 //! ```text
-//! out: client --ChannelData--> server listener --> relay socket --> peer
-//! in:  peer --> relay socket --> server listener --ChannelData--> client
+//! out:  client --ChannelData--> server listener --> relay socket --> peer
+//! in:   peer --> relay socket --> server listener --ChannelData--> client
+//! pair: client A --ChannelData--> server --ChannelData--> client B
 //! ```
 //!
-//! Usage: `single <server> <secret> <out|in> <size> <seconds> <pps, 0 = flat out>`
+//! In `pair`, the peer is another TURN client of the same server: A and B
+//! each bind a channel to the other's relayed address. It is the only
+//! shape servers with virtual relays (no relay sockets, such as turn-rs)
+//! support, so it is how to compare against them.
+//!
+//! Usage: `single <server> <secret> <out|in|pair> <size> <seconds> <pps, 0 = flat out>`
 //!
 //! Sends are paced evenly (or as fast as possible with 0). Prints the
 //! rate each second, then the steady-state average, skipping the first
@@ -19,7 +25,7 @@ use std::time::{Duration, Instant};
 use batonlabs_turn_bench::{CHANNEL, Client, arg, pace, udp_socket};
 use turn::{ChannelNumber, channel_data_header};
 
-const USAGE: &str = "single <server> <secret> <out|in> <size> <seconds> <pps, 0 = flat out>";
+const USAGE: &str = "single <server> <secret> <out|in|pair> <size> <seconds> <pps, 0 = flat out>";
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn main() {
@@ -31,18 +37,27 @@ fn main() {
     let seconds: u64 = arg(&args, 5, USAGE);
     let pps: u64 = arg(&args, 6, USAGE);
     let inbound = direction == "in";
+    let pair = direction == "pair";
 
     let client = Client::allocate(server, secret.as_bytes(), "single");
+    // The peer: a plain socket, or in `pair` a second TURN client.
+    let other = pair.then(|| Client::allocate(server, secret.as_bytes(), "single-b"));
     let peer = udp_socket();
-    let peer_addr = peer.local_addr().expect("peer address");
+    let peer_addr = match &other {
+        Some(other) => {
+            other.bind_channel(client.relayed);
+            other.relayed
+        }
+        None => peer.local_addr().expect("peer address"),
+    };
     client.bind_channel(peer_addr);
     eprintln!(
         "allocation {}, peer {peer_addr}, {} {size}-byte payloads, {}",
         client.relayed,
-        if inbound {
-            "peer -> client"
-        } else {
-            "client -> peer"
+        match direction.as_str() {
+            "in" => "peer -> client",
+            "pair" => "client A -> client B",
+            _ => "client -> peer",
         },
         if pps == 0 {
             "flat out".to_owned()
@@ -64,7 +79,11 @@ fn main() {
         let channel = ChannelNumber::new(CHANNEL).expect("valid channel");
         let mut frame = channel_data_header(channel, size).to_vec();
         frame.resize(frame.len() + usize::from(size), 0x55);
-        (client.socket.try_clone(), peer.try_clone(), None, frame)
+        let rx = match &other {
+            Some(other) => other.socket.try_clone(),
+            None => peer.try_clone(),
+        };
+        (client.socket.try_clone(), rx, None, frame)
     };
     let (tx, rx) = (tx.expect("clone socket"), rx.expect("clone socket"));
 
@@ -141,4 +160,7 @@ fn main() {
         r * f64::from(size) * 8.0 / 1e6
     );
     client.delete();
+    if let Some(other) = other {
+        other.delete();
+    }
 }

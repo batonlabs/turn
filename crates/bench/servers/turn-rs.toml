@@ -1,0 +1,19 @@
+# turn-rs (mycrl/turn-rs at 3397d0b, 5.0.0-alpha.1) set up like
+# turn-server in the benchmarks: plain UDP on 127.0.0.1:3478, shared
+# secret, relay ports 49152-65535, logging off. Build with UDP only:
+#   cargo build --release --no-default-features --features udp
+[server]
+port-range = "49152..65535"
+realm = "batonlabs"
+
+[[server.interfaces]]
+transport = "udp"
+listen = "127.0.0.1:3478"
+external = "127.0.0.1:3478"
+
+[log]
+level = "error"
+stdout = false
+
+[auth]
+static-auth-secret = "bench-secret"
