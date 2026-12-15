@@ -10,6 +10,7 @@ pub mod attribute;
 mod channel;
 pub mod error_code;
 pub mod method;
+pub mod stream;
 
 pub use allocation::{
     Allocation, AllocationError, Allocations, CHANNEL_LIFETIME, FiveTuple, Lifetimes,
