@@ -113,6 +113,10 @@ pub struct SendBatch {
     count: usize,
     #[cfg(target_os = "linux")]
     headers: nix::sys::socket::MultiHeaders<nix::sys::socket::SockaddrStorage>,
+    /// Destinations in the form `sendmmsg` takes, filled only for the
+    /// datagrams being sent, and reused between calls.
+    #[cfg(target_os = "linux")]
+    addrs: Box<[Option<nix::sys::socket::SockaddrStorage>]>,
 }
 
 impl SendBatch {
@@ -124,6 +128,8 @@ impl SendBatch {
             count: 0,
             #[cfg(target_os = "linux")]
             headers: nix::sys::socket::MultiHeaders::preallocate(BATCH, None),
+            #[cfg(target_os = "linux")]
+            addrs: vec![None; BATCH].into_boxed_slice(),
         }
     }
 
@@ -184,18 +190,30 @@ impl SendBatch {
         use std::os::fd::AsRawFd;
 
         let pending = self.count - start;
+        // One datagram: a plain send is cheaper than setting up sendmmsg.
+        // This is the common case with many allocations, where each relay
+        // socket gets one datagram per batch from clients.
+        if pending == 1 {
+            return socket
+                .send_to(&self.bufs[start][..self.lens[start]], self.dests[start])
+                .map(|_| 1);
+        }
+        for i in 0..pending {
+            self.addrs[i] = Some(SockaddrStorage::from(self.dests[start + i]));
+        }
         let slices: [[IoSlice<'_>; 1]; BATCH] = std::array::from_fn(|i| {
-            let j = (start + i).min(BATCH - 1);
-            [IoSlice::new(&self.bufs[j][..self.lens[j]])]
-        });
-        let addrs: [Option<SockaddrStorage>; BATCH] = std::array::from_fn(|i| {
-            (i < pending).then(|| SockaddrStorage::from(self.dests[start + i]))
+            let data = if i < pending {
+                &self.bufs[start + i][..self.lens[start + i]]
+            } else {
+                &[][..]
+            };
+            [IoSlice::new(data)]
         });
         let results = sendmmsg(
             socket.as_raw_fd(),
             &mut self.headers,
             &slices[..pending],
-            &addrs[..pending],
+            &self.addrs[..pending],
             [],
             MsgFlags::MSG_DONTWAIT,
         )
