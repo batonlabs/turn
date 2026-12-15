@@ -1,10 +1,11 @@
 //! The batonlabs TURN server, as a library.
 //!
-//! Answers STUN Binding requests and relays data for TURN clients,
-//! authenticated with TURN REST credentials. The `turn-server` binary is
-//! a thin wrapper: it works out [`Options`] from a config file, flags and
-//! the environment (see [`options`]) and calls [`run`]. A program that
-//! embeds the server builds the options itself.
+//! Answers STUN Binding requests and relays data for TURN clients. The
+//! `turn-server` binary is a thin wrapper: it works out [`Options`] from
+//! a config file, flags and the environment (see [`options`]) and calls
+//! [`run`] with [`RestHooks`], TURN REST credentials with one shared
+//! secret. A program that embeds the server builds the options itself
+//! and decides credentials with [`Hooks`] of its own.
 //!
 //! Clients reach it over UDP and, unless TCP is turned off, over TCP on
 //! the same address, for networks that block UDP; and over TLS, usually
@@ -20,6 +21,7 @@
 
 mod batch;
 mod buffer;
+mod hooks;
 pub mod options;
 mod ready;
 mod relay;
@@ -37,19 +39,22 @@ use mio::net::{TcpListener, UdpSocket};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::buffer::{human, set_buffers};
+pub use crate::hooks::{Credential, Hooks, KeyRequest, RestHooks};
 pub use crate::options::Options;
 use crate::options::Tls;
 pub use crate::server::Config;
 use crate::stats::{Report, ReportSlot};
+pub use stun::{LONG_TERM_KEY_LEN, RestCredentials, long_term_key};
 
-/// Starts the workers and serves until one fails.
+/// Starts the workers and serves until one fails, with `hooks` deciding
+/// credentials.
 ///
 /// # Errors
 ///
 /// Starting fails if a socket cannot be bound or the TLS certificate or
 /// key cannot be loaded. Once started it does not return: a worker that
 /// fails stops the process, as its clients would go unanswered.
-pub fn run(options: Options) -> io::Result<()> {
+pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
     let Options {
         listen,
         listener_buffer,
@@ -58,6 +63,8 @@ pub fn run(options: Options) -> io::Result<()> {
         tcp,
         tls,
         config,
+        // The hooks' business, not the server's.
+        secret: _,
     } = options;
     let tls = match tls {
         Some(Tls { listen, cert, key }) => Some((listen, tls_config(&cert, &key)?)),
@@ -107,11 +114,13 @@ pub fn run(options: Options) -> io::Result<()> {
     let mut nonce_secret = [0u8; 32];
     getrandom::fill(&mut nonce_secret).map_err(io::Error::other)?;
     let config = Arc::new(config);
+    let hooks: Arc<dyn Hooks> = Arc::new(hooks);
     let reports: Arc<[Mutex<Report>]> = (0..threads).map(|_| Mutex::default()).collect();
 
     let workers = listeners.into_iter().zip(tcp_listeners).zip(tls_listeners);
     for (i, ((socket, tcp_listener), tls_listener)) in workers.enumerate() {
         let config = Arc::clone(&config);
+        let hooks = Arc::clone(&hooks);
         let report = Arc::clone(&reports);
         std::thread::Builder::new()
             .name(format!("worker-{i}"))
@@ -126,6 +135,7 @@ pub fn run(options: Options) -> io::Result<()> {
                     tls_listener,
                     &config,
                     &nonce_secret,
+                    hooks,
                     slot.as_ref(),
                 );
                 // A worker only returns on a fatal error. Its clients would

@@ -7,11 +7,11 @@
 //! listening socket.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use stun::{
     AttributeType, Authentication, Authenticator, Class, EncodeError, ErrorCode, Message,
-    MessageType, MessageWriter, Method, Nonces, RestCredentials, TRANSACTION_ID_LEN,
-    decode_xor_address,
+    MessageType, MessageWriter, Method, Nonces, TRANSACTION_ID_LEN, decode_xor_address,
 };
 use turn::attribute::{
     CHANNEL_NUMBER, DATA, LIFETIME, PROTOCOL_UDP, REQUESTED_TRANSPORT, TurnAttributeError,
@@ -24,6 +24,7 @@ use turn::{
 };
 
 use crate::batch::{BATCH, RecvBatch};
+use crate::hooks::{Hooks, KeyRequest};
 use crate::relay::Relays;
 use crate::stats::Stats;
 
@@ -56,15 +57,10 @@ const KNOWN_ATTRIBUTES: &[AttributeType] = &[
 ];
 
 /// Settings that do not change while the server runs.
-///
-/// Not `Debug`: it holds the shared secret.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Config {
     /// The REALM sent in challenges, part of every long-term key.
     pub realm: String,
-    /// The secret shared with the app backend that issues TURN REST
-    /// credentials.
-    pub secret: Vec<u8>,
     /// The address relay sockets are bound on.
     pub relay_ip: IpAddr,
     /// The address clients and peers are told in XOR-RELAYED-ADDRESS:
@@ -81,14 +77,13 @@ pub struct Config {
 
 /// Everything one event loop needs to answer requests.
 ///
-/// Not `Debug`: it holds the shared secret and the nonce key, which must
-/// never end up in a log.
+/// Not `Debug`: it holds the nonce key, which must never end up in a log.
 pub struct Server {
     realm: String,
     relay_ip: IpAddr,
     nat: Nat,
     auth: Authenticator,
-    rest: RestCredentials,
+    hooks: Arc<dyn Hooks>,
     allocations: Allocations,
     relays: Relays,
     stats: Stats,
@@ -96,8 +91,14 @@ pub struct Server {
 
 impl Server {
     /// A server with no allocations. `nonce_secret` keys the nonces; it
-    /// should be random and never leave the process.
-    pub fn new(config: &Config, nonce_secret: &[u8], relays: Relays) -> Self {
+    /// should be random and never leave the process. `hooks` decide whose
+    /// credentials are valid.
+    pub fn new(
+        config: &Config,
+        nonce_secret: &[u8],
+        relays: Relays,
+        hooks: Arc<dyn Hooks>,
+    ) -> Self {
         Self {
             realm: config.realm.clone(),
             relay_ip: config.relay_ip,
@@ -106,7 +107,7 @@ impl Server {
                 external_ip: config.external_ip,
             },
             auth: Authenticator::new(&config.realm, Nonces::new(nonce_secret, NONCE_LIFETIME)),
-            rest: RestCredentials::new(&config.secret),
+            hooks,
             allocations: Allocations::new(config.lifetimes),
             relays,
             stats: Stats::default(),
@@ -310,10 +311,14 @@ impl Server {
     ) -> Option<&'out [u8]> {
         let request_method = request.message_type().method;
         let id = request.transaction_id();
-        let rest = &self.rest;
-        let realm = self.realm.as_bytes();
+        let hooks = &*self.hooks;
+        let realm = self.realm.as_str();
+        let verify = |key: &[u8; 16]| request.verify_integrity(key).is_ok();
         let (username, key) = match self.auth.authenticate(request, tuple.client, now, |user| {
-            rest.key_for(user, realm, now)
+            // A USERNAME that is not UTF-8 cannot be anyone's.
+            let user = core::str::from_utf8(user).ok()?;
+            let request = KeyRequest::new(user, realm, tuple.client, now, &verify);
+            hooks.key(&request).map(|credential| credential.key)
         }) {
             Authentication::Authenticated { username, key } => (username, key),
             Authentication::Rejected(rejection) => {
@@ -766,7 +771,12 @@ const fn error(method: Method) -> MessageType {
 mod tests {
     use super::*;
     use mio::Poll;
-    use stun::{decode_error_code, decode_unknown_attributes, decode_xor_address, long_term_key};
+    use stun::{
+        RestCredentials, decode_error_code, decode_unknown_attributes, decode_xor_address,
+        long_term_key,
+    };
+
+    use crate::hooks::RestHooks;
     use turn::Transport;
 
     const NOW: u64 = 1_800_000_000;
@@ -776,6 +786,10 @@ mod tests {
     const MAX: usize = 2048;
 
     fn server() -> (Poll, Server) {
+        server_with(Arc::new(RestHooks::new(SECRET)))
+    }
+
+    fn server_with(hooks: Arc<dyn Hooks>) -> (Poll, Server) {
         let poll = Poll::new().unwrap();
         let ip = IpAddr::from([127, 0, 0, 1]);
         let relays = Relays::new(
@@ -786,14 +800,13 @@ mod tests {
         );
         let config = Config {
             realm: REALM.to_owned(),
-            secret: SECRET.to_vec(),
             relay_ip: ip,
             external_ip: ip,
             lifetimes: Lifetimes::RFC,
             relay_buffer: 64 * 1024,
             relay_ports: crate::relay::DEFAULT_PORTS,
         };
-        (poll, Server::new(&config, b"nonce secret", relays))
+        (poll, Server::new(&config, b"nonce secret", relays, hooks))
     }
 
     fn tuple() -> FiveTuple {
@@ -903,6 +916,51 @@ mod tests {
 
         assert_eq!(server.allocation_count(), 1);
         assert_eq!(server.relay_count(), 1);
+    }
+
+    /// Hooks with several secrets and usernames that do not say which
+    /// one issued them: each is tried against MESSAGE-INTEGRITY.
+    struct Secrets(Vec<&'static [u8]>);
+
+    impl Hooks for Secrets {
+        fn key(&self, request: &KeyRequest<'_>) -> Option<crate::hooks::Credential> {
+            let username = request.username.as_bytes();
+            (0u64..).zip(&self.0).find_map(|(secret_id, secret)| {
+                let password = RestCredentials::new(secret).password(username);
+                let key = long_term_key(username, request.realm.as_bytes(), &password);
+                request
+                    .verify(&key)
+                    .then_some(crate::hooks::Credential { key, secret_id })
+            })
+        }
+    }
+
+    #[test]
+    fn hooks_can_find_the_secret_by_trying_each() {
+        let (_poll, mut server) = server_with(Arc::new(Secrets(vec![b"first", b"second"])));
+        let nonce = challenge(&mut server);
+        // A plain username, keyed with the second secret.
+        let user = |secret: &[u8]| {
+            let password = RestCredentials::new(secret).password(b"alice");
+            Client {
+                username: "alice".to_owned(),
+                key: long_term_key(b"alice", REALM.as_bytes(), &password),
+            }
+        };
+        let request = |who: &Client| {
+            authed(method::ALLOCATE, who, &nonce, |w| {
+                w.add_attribute(
+                    REQUESTED_TRANSPORT,
+                    &turn::attribute::requested_transport(PROTOCOL_UDP),
+                )
+                .unwrap();
+            })
+        };
+        let second = user(b"second");
+        assert_eq!(code(&mut server, &second, &request(&second)), 0);
+        // A secret the hooks do not have: 401.
+        let response = send_as(&mut server, tuple_b(), &request(&user(b"third")));
+        assert_eq!(error_code_of(&Message::parse(&response).unwrap()), 401);
     }
 
     #[test]
@@ -1429,14 +1487,21 @@ mod tests {
         );
         let config = Config {
             realm: REALM.to_owned(),
-            secret: SECRET.to_vec(),
             relay_ip: ip,
             external_ip: IpAddr::from(EXTERNAL),
             lifetimes: Lifetimes::RFC,
             relay_buffer: 64 * 1024,
             relay_ports: crate::relay::DEFAULT_PORTS,
         };
-        (poll, Server::new(&config, b"nonce secret", relays))
+        (
+            poll,
+            Server::new(
+                &config,
+                b"nonce secret",
+                relays,
+                Arc::new(RestHooks::new(SECRET)),
+            ),
+        )
     }
 
     fn tuple_b() -> FiveTuple {

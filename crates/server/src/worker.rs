@@ -16,6 +16,7 @@ use mio::{Events, Interest, Poll, Token};
 use turn::{FiveTuple, Transport, is_channel_data};
 
 use crate::batch::{self, MAX_DATAGRAM, RecvBatch, SendBatch};
+use crate::hooks::Hooks;
 use crate::ready::ReadyQueue;
 use crate::relay::{self, Relays};
 use crate::server::{Config, Server};
@@ -40,14 +41,16 @@ const TICK: Duration = Duration::from_secs(1);
 /// Runs an event loop on `socket`, and on the TCP and TLS listeners
 /// there are, until an unrecoverable error.
 ///
-/// `nonce_secret` keys the nonces. With a `report` slot, the worker publishes its
-/// counters there once a second, for the `--stats` line.
+/// `nonce_secret` keys the nonces and `hooks` decide credentials. With a
+/// `report` slot, the worker publishes its counters there once a second,
+/// for the `--stats` line.
 pub fn run(
     mut socket: UdpSocket,
     tcp_listener: Option<TcpListener>,
     tls_listener: Option<(TcpListener, Arc<rustls::ServerConfig>)>,
     config: &Config,
     nonce_secret: &[u8],
+    hooks: Arc<dyn Hooks>,
     report: Option<&ReportSlot>,
 ) -> io::Result<()> {
     let local = socket.local_addr()?;
@@ -60,7 +63,7 @@ pub fn run(
         config.relay_buffer,
         config.relay_ports.clone(),
     );
-    let mut server = Server::new(config, nonce_secret, relays);
+    let mut server = Server::new(config, nonce_secret, relays, hooks);
 
     let tcp = if tcp_listener.is_some() || tls_listener.is_some() {
         Some(Tcp::new(

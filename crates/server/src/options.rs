@@ -53,8 +53,13 @@ pub struct Options {
     pub tcp: bool,
     /// Also listen for TURN over TLS.
     pub tls: Option<Tls>,
-    /// What every worker needs: realm, secret, relay addresses and ports.
+    /// What every worker needs: realm, relay addresses and ports.
     pub config: Config,
+    /// The TURN REST shared secret, from `TURN_SECRET` or
+    /// `static-auth-secret`, for [`RestHooks`](crate::RestHooks).
+    /// [`run`](crate::run) does not read it: credentials are up to the
+    /// hooks.
+    pub secret: Option<Vec<u8>>,
 }
 
 /// Where to listen for TLS, with which certificate chain and key.
@@ -107,7 +112,8 @@ enum Size {
 /// # Errors
 ///
 /// An `InvalidInput` error saying what is wrong: an unknown flag or key,
-/// a value that does not parse, a missing secret, and so on.
+/// a value that does not parse, and so on. A missing secret is not an
+/// error here, as hooks of one's own may not need it.
 pub fn parse(
     args: &[String],
     env_secret: Option<String>,
@@ -175,11 +181,6 @@ pub fn parse(
     if threads == 0 {
         return Err(invalid("threads must be at least 1"));
     }
-    let secret = env_secret.or(file.static_auth_secret).ok_or_else(|| {
-        invalid(
-            "set TURN_SECRET to the TURN REST shared secret (or static-auth-secret in the file)",
-        )
-    })?;
 
     Ok(Options {
         listen,
@@ -194,13 +195,15 @@ pub fn parse(
         tls,
         config: Config {
             realm: file.realm.unwrap_or_else(|| DEFAULT_REALM.to_owned()),
-            secret: secret.into_bytes(),
             relay_ip,
             external_ip: file.external_ip.unwrap_or(relay_ip),
             lifetimes: Lifetimes::RFC,
             relay_buffer: size("relay-buffer", file.relay_buffer, DEFAULT_RELAY_BUFFER)?,
             relay_ports: ports,
         },
+        secret: env_secret
+            .or(file.static_auth_secret)
+            .map(String::into_bytes),
     })
 }
 
@@ -317,7 +320,7 @@ mod tests {
         assert_eq!(options.listener_buffer, 8 * 1024 * 1024);
         assert_eq!(options.threads, 4);
         assert!(options.tcp && !options.stats && options.tls.is_none());
-        assert_eq!(options.config.secret, b"s");
+        assert_eq!(options.secret.as_deref(), Some(&b"s"[..]));
     }
 
     #[test]
@@ -377,11 +380,11 @@ mod tests {
     fn the_environment_secret_wins_over_the_file() {
         let file = "static-auth-secret = \"from-file\"\nrelay-ip = \"10.0.0.5\"\n";
         let from_env = parse_with(&["--config", "f"], file, Some("from-env")).unwrap();
-        assert_eq!(from_env.config.secret, b"from-env");
+        assert_eq!(from_env.secret.as_deref(), Some(&b"from-env"[..]));
         let from_file = parse_with(&["--config", "f"], file, None).unwrap();
-        assert_eq!(from_file.config.secret, b"from-file");
-        let none = parse_with(&["--relay-ip", "10.0.0.5"], "", None);
-        assert!(error(none).contains("TURN_SECRET"));
+        assert_eq!(from_file.secret.as_deref(), Some(&b"from-file"[..]));
+        let none = parse_with(&["--relay-ip", "10.0.0.5"], "", None).unwrap();
+        assert_eq!(none.secret, None);
     }
 
     #[test]

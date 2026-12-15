@@ -505,7 +505,6 @@ mod tests {
             let ip = IpAddr::from([127, 0, 0, 1]);
             let config = Config {
                 realm: REALM.to_owned(),
-                secret: SECRET.to_vec(),
                 relay_ip: ip,
                 external_ip: ip,
                 lifetimes: Lifetimes::RFC,
@@ -518,6 +517,7 @@ mod tests {
                 Some((tls, tls_config)),
                 &config,
                 b"nonce secret",
+                std::sync::Arc::new(crate::hooks::RestHooks::new(SECRET)),
                 None,
             )
         });
