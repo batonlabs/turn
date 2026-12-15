@@ -49,10 +49,11 @@ pub struct Sockets {
     pub tls: Option<(TcpListener, Arc<rustls::ServerConfig>)>,
 }
 
-/// Runs an event loop on `sockets` until an unrecoverable error.
+/// Runs an event loop on `sockets` until `control` says to stop, then
+/// ends every allocation and returns; or until an unrecoverable error.
 ///
 /// `nonce_secret` keys the nonces and `hooks` decide credentials;
-/// `control` brings new TLS configurations. With a
+/// `control` brings new TLS configurations and the stop. With a
 /// `report` slot, the worker publishes its counters there once a second,
 /// for the `--stats` line.
 pub fn run(
@@ -131,6 +132,10 @@ pub fn run(
         longest_pass = longest_pass.max(pass_started.elapsed());
 
         if now != last_expire {
+            if control.stopping() {
+                server.shutdown();
+                return Ok(());
+            }
             if let Some(tcp) = &mut io.tcp {
                 for token in tcp.paused_listeners() {
                     ready.push(token);

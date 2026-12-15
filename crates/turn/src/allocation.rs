@@ -469,6 +469,13 @@ impl Allocations {
         expired
     }
 
+    /// Removes every allocation and returns them, for a server that is
+    /// stopping.
+    pub fn remove_all(&mut self) -> Vec<(FiveTuple, Allocation)> {
+        self.by_relayed.clear();
+        self.by_tuple.drain().collect()
+    }
+
     /// How many allocations exist.
     #[must_use]
     pub fn len(&self) -> usize {

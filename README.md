@@ -47,6 +47,10 @@ flags override: `turn-server --config turn-server.toml`. See
 | `--max-permissions` | `1000` | Live permissions per allocation; past it, CreatePermission and ChannelBind get 508 |
 | `--stats` | off | Print counters once a second: datagrams each way, and drops by reason |
 
+`SIGHUP` reloads the TLS certificate. `SIGTERM` or `SIGINT` stops the
+server within a second, ending every allocation first, so hooks get each
+one's final usage.
+
 For production hosts (kernel limits, file descriptors, checking for drops), see [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Embedding

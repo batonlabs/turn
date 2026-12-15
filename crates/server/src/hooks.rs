@@ -133,6 +133,8 @@ pub enum EndReason {
     Deleted,
     /// Its client's TCP or TLS connection closed.
     ConnectionClosed,
+    /// The server is stopping, on SIGTERM or SIGINT.
+    Shutdown,
 }
 
 /// An allocation's relayed traffic since it was created.

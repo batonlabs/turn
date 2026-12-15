@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mio::net::{TcpListener, UdpSocket};
-use signal_hook::consts::SIGHUP;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -53,14 +53,16 @@ use crate::stats::{Report, ReportSlot};
 pub use stun::{LONG_TERM_KEY_LEN, RestCredentials, long_term_key};
 pub use turn::Transport;
 
-/// Starts the workers and serves until one fails, with `hooks` deciding
-/// credentials.
+/// Starts the workers and serves, with `hooks` deciding credentials and
+/// allocations, until SIGTERM or SIGINT. Then every allocation ends, with
+/// its [`Event::Ended`], and it returns, so the caller can deliver the
+/// last events before exiting. SIGHUP reloads the TLS certificate.
 ///
 /// # Errors
 ///
 /// Starting fails if a socket cannot be bound or the TLS certificate or
-/// key cannot be loaded. Once started it does not return: a worker that
-/// fails stops the process, as its clients would go unanswered.
+/// key cannot be loaded. A worker that fails later stops the process, as
+/// its clients would go unanswered.
 pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
     let Options {
         listen,
@@ -104,15 +106,16 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
     let reports: Arc<[Mutex<Report>]> = (0..threads).map(|_| Mutex::default()).collect();
     let control = Arc::new(Control::default());
     // Signals are taken before the workers start, so none is missed.
-    let mut signals = Signals::new([SIGHUP])?;
+    let mut signals = Signals::new([SIGHUP, SIGTERM, SIGINT])?;
+    let mut workers = Vec::with_capacity(threads);
 
-    let workers = listeners.into_iter().zip(tcp_listeners).zip(tls_listeners);
-    for (i, ((socket, tcp_listener), tls_listener)) in workers.enumerate() {
+    let sockets = listeners.into_iter().zip(tcp_listeners).zip(tls_listeners);
+    for (i, ((socket, tcp_listener), tls_listener)) in sockets.enumerate() {
         let config = Arc::clone(&config);
         let hooks = Arc::clone(&hooks);
         let report = Arc::clone(&reports);
         let control = Arc::clone(&control);
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name(format!("worker-{i}"))
             .spawn(move || {
                 let slot = stats.then_some(ReportSlot {
@@ -132,13 +135,14 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
                     &control,
                     slot.as_ref(),
                 );
-                // A worker only returns on a fatal error. Its clients would
-                // go unanswered, so stop the whole server.
+                // A worker that fails leaves its clients unanswered: stop
+                // the whole server.
                 if let Err(err) = result {
                     eprintln!("worker {i} failed: {err}");
+                    std::process::exit(1);
                 }
-                std::process::exit(1);
             })?;
+        workers.push(worker);
     }
 
     if stats {
@@ -149,9 +153,18 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
     for signal in signals.forever() {
         if signal == SIGHUP {
             reload_tls(tls_files.as_ref(), &control);
+        } else {
+            break; // SIGTERM or SIGINT
         }
     }
-    unreachable!("Signals::forever never ends")
+    eprintln!("stopping: ending every allocation");
+    control.stop();
+    for worker in workers {
+        // A worker that panicked has aborted the process already.
+        let _ = worker.join();
+    }
+    eprintln!("stopped");
+    Ok(())
 }
 
 /// Reads the certificate chain and key again, for renewed certificates,

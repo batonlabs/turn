@@ -344,6 +344,14 @@ impl Server {
         }
     }
 
+    /// Ends every allocation, for a server that is stopping: each gets
+    /// its [`Event::Ended`], with its final usage.
+    pub fn shutdown(&mut self) {
+        for (_, allocation) in self.allocations.remove_all() {
+            self.end(allocation.relayed(), EndReason::Shutdown);
+        }
+    }
+
     /// Closes the relay socket of an allocation that was just removed
     /// and, if the hooks accepted it, reports its end.
     fn end(&mut self, relayed: SocketAddr, reason: EndReason) {
@@ -1889,6 +1897,28 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn shutdown_ends_every_allocation() {
+        let hooks = Arc::new(Recorder::default());
+        let (_poll, mut server, _, _) = allocate_with(&hooks);
+        let allocation = alice_allocation(&server);
+        hooks.take();
+        server.shutdown();
+        assert_eq!(
+            hooks.take(),
+            [Event::Ended {
+                allocation,
+                usage: Usage {
+                    started_at: NOW,
+                    ..Usage::default()
+                },
+                reason: EndReason::Shutdown
+            }]
+        );
+        assert_eq!(server.allocation_count(), 0);
+        assert_eq!(server.relay_count(), 0);
     }
 
     #[test]
