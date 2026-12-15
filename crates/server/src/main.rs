@@ -4,7 +4,7 @@
 //! UDP, authenticated with TURN REST credentials.
 //!
 //! ```text
-//! TURN_SECRET=... turn-server [--listen ADDR] [--relay-ip IP] [--realm REALM]
+//! TURN_SECRET=... turn-server [--listen ADDR] [--relay-ip IP] [--external-ip IP] [--realm REALM]
 //!                              [--listener-buffer SIZE] [--relay-buffer SIZE]
 //!                              [--threads N] [--stats]
 //! ```
@@ -84,10 +84,15 @@ fn main() -> io::Result<()> {
         .min()
         .unwrap_or(0);
     eprintln!(
-        "listening on udp {local} with {threads} worker{} (buffer {}), relaying on {}, realm {:?}",
+        "listening on udp {local} with {threads} worker{} (buffer {}), relaying on {}{}, realm {:?}",
         if threads == 1 { "" } else { "s" },
         human(granted),
         config.relay_ip,
+        if config.external_ip == config.relay_ip {
+            String::new()
+        } else {
+            format!(" (advertised as {})", config.external_ip)
+        },
         config.realm
     );
     if granted < listener_buffer {
@@ -184,6 +189,7 @@ fn parse_args() -> io::Result<Options> {
 
     let mut listen = DEFAULT_LISTEN.to_owned();
     let mut relay_ip = None;
+    let mut external_ip = None;
     let mut realm = DEFAULT_REALM.to_owned();
     let mut listener_buffer = DEFAULT_LISTENER_BUFFER;
     let mut relay_buffer = DEFAULT_RELAY_BUFFER;
@@ -204,6 +210,7 @@ fn parse_args() -> io::Result<Options> {
         match flag.as_str() {
             "--listen" => listen = value,
             "--relay-ip" => relay_ip = Some(value),
+            "--external-ip" => external_ip = Some(value),
             "--realm" => realm = value,
             "--listener-buffer" => listener_buffer = size(&flag, &value)?,
             "--relay-buffer" => relay_buffer = size(&flag, &value)?,
@@ -233,6 +240,13 @@ fn parse_args() -> io::Result<Options> {
             ));
         }
     };
+    // Behind 1:1 NAT, clients must be told the public address instead.
+    let external_ip: IpAddr = match external_ip {
+        Some(ip) => ip
+            .parse()
+            .map_err(|err| invalid(format!("--external-ip: {err}")))?,
+        None => relay_ip,
+    };
     let secret = std::env::var("TURN_SECRET")
         .map_err(|_| invalid("set TURN_SECRET to the TURN REST shared secret".into()))?;
 
@@ -246,6 +260,7 @@ fn parse_args() -> io::Result<Options> {
             realm,
             secret: secret.into_bytes(),
             relay_ip,
+            external_ip,
             lifetimes: Lifetimes::RFC,
         },
     })

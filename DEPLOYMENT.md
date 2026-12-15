@@ -22,10 +22,26 @@ TURN_SECRET=change-me turn-server --listen 0.0.0.0:3478 --relay-ip 203.0.113.10
 - `TURN_SECRET` is the TURN REST shared secret, the same one your backend
   uses to issue credentials. It is read from the environment so it does not
   show up in `ps`.
-- `--relay-ip` is the address clients and peers are told to send to. It must
-  be an address on this machine that the internet can reach, such as a
-  public or floating IP. Hosts behind 1:1 NAT (a private address mapped to a
-  public one, as on AWS) are not supported yet.
+- `--relay-ip` is the address relay sockets bind to, and the address
+  clients and peers are told to send to. On a host with a public or
+  floating IP on its interface (Hetzner, bare metal), that is all it needs.
+
+### Behind 1:1 NAT (AWS, GCP, Oracle, Azure)
+
+There the machine only has a private address, and the provider maps a
+public one to it. Bind to the private address and tell clients the public
+one:
+
+```sh
+TURN_SECRET=change-me turn-server --listen 0.0.0.0:3478 \
+  --relay-ip 10.0.0.5 --external-ip 203.0.113.10
+```
+
+Clients only ever see the external address. When two clients of the same
+server relay to each other, each names the other by that external
+address; the server recognizes it and delivers locally instead of sending
+out through the provider's NAT and back, which many providers do not
+support.
 
 A systemd unit:
 

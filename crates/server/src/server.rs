@@ -65,9 +65,12 @@ pub struct Config {
     /// The secret shared with the app backend that issues TURN REST
     /// credentials.
     pub secret: Vec<u8>,
-    /// The address relay sockets are bound on, and so the address
-    /// clients and peers see in XOR-RELAYED-ADDRESS.
+    /// The address relay sockets are bound on.
     pub relay_ip: IpAddr,
+    /// The address clients and peers are told in XOR-RELAYED-ADDRESS:
+    /// the public address behind 1:1 NAT (AWS, GCP, Oracle), else the
+    /// same as `relay_ip`.
+    pub external_ip: IpAddr,
     /// Allocation lifetimes.
     pub lifetimes: Lifetimes,
 }
@@ -79,6 +82,7 @@ pub struct Config {
 pub struct Server {
     realm: String,
     relay_ip: IpAddr,
+    nat: Nat,
     auth: Authenticator,
     rest: RestCredentials,
     allocations: Allocations,
@@ -93,6 +97,10 @@ impl Server {
         Self {
             realm: config.realm.clone(),
             relay_ip: config.relay_ip,
+            nat: Nat {
+                relay_ip: config.relay_ip,
+                external_ip: config.external_ip,
+            },
             auth: Authenticator::new(&config.realm, Nonces::new(nonce_secret, NONCE_LIFETIME)),
             rest: RestCredentials::new(&config.secret),
             allocations: Allocations::new(config.lifetimes),
@@ -221,7 +229,7 @@ impl Server {
                     .copy_from_slice(&channel_data_header(channel, length));
                 deliver(buf, tuple);
             } else if let Some(indication) =
-                data_indication(out, peer, &buf[CHANNEL_DATA_HEADER_LEN..])
+                data_indication(out, self.nat.outward(peer), &buf[CHANNEL_DATA_HEADER_LEN..])
             {
                 deliver(indication, tuple);
             }
@@ -267,6 +275,7 @@ impl Server {
             self.stats.malformed += 1;
             return;
         };
+        let peer = self.nat.inward(peer);
         if allocation.is_permitted(peer.ip(), now) {
             let relayed = allocation.relayed();
             self.relays.queue(relayed, data.value(), peer);
@@ -348,6 +357,7 @@ impl Server {
             // send it again. Anything else on this 5-tuple is a mismatch.
             if existing.transaction_id() == id {
                 let (relayed, remaining) = (existing.relayed(), existing.remaining(now));
+                let relayed = self.nat.outward(relayed);
                 return allocated(respond, out, relayed, tuple.client, remaining);
             }
             return respond.fail(out, error_code::ALLOCATION_MISMATCH, "Allocation Mismatch");
@@ -390,7 +400,13 @@ impl Server {
         {
             Ok(allocation) => {
                 let remaining = allocation.remaining(now);
-                allocated(respond, out, relayed, tuple.client, remaining)
+                allocated(
+                    respond,
+                    out,
+                    self.nat.outward(relayed),
+                    tuple.client,
+                    remaining,
+                )
             }
             // Checked above, so this would be a bug: fail safely.
             Err(err) => {
@@ -445,7 +461,8 @@ impl Server {
         if peers.clone().next().is_none() || peers.clone().any(|peer| peer.is_err()) {
             return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
         }
-        let peers = peers.flatten().map(|peer| peer.ip());
+        let nat = self.nat;
+        let peers = peers.flatten().map(move |peer| nat.inward(peer).ip());
         if !peers.clone().all(|ip| peer_allowed(ip, self.relay_ip)) {
             return respond.fail(out, error_code::FORBIDDEN, "Forbidden");
         }
@@ -475,6 +492,7 @@ impl Server {
         let (Some(Ok(Some(channel))), Some(Ok(peer))) = (channel, peer) else {
             return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
         };
+        let peer = self.nat.inward(peer);
         if !peer_allowed(peer.ip(), self.relay_ip) {
             return respond.fail(out, error_code::FORBIDDEN, "Forbidden");
         }
@@ -511,6 +529,43 @@ impl Server {
     #[cfg(test)]
     pub fn relay_count(&self) -> usize {
         self.relays.len()
+    }
+}
+
+/// Translation between the address relay sockets are bound on and the
+/// address clients are told, for servers behind 1:1 NAT.
+///
+/// Clients only ever see the external address. When one of our clients
+/// names another's relayed address as its peer, it uses the external
+/// address; sending there from inside the cloud would go out through the
+/// provider's NAT and back, which many providers do not do. So peer
+/// addresses on the external IP are taken in as the relay IP, keeping
+/// the data on this machine and matching permissions to where it will
+/// come from, and addresses on the relay IP are reported back as the
+/// external IP.
+#[derive(Clone, Copy, Debug)]
+struct Nat {
+    relay_ip: IpAddr,
+    external_ip: IpAddr,
+}
+
+impl Nat {
+    /// A peer address from a client, as the server must use it.
+    fn inward(self, addr: SocketAddr) -> SocketAddr {
+        if addr.ip() == self.external_ip {
+            SocketAddr::new(self.relay_ip, addr.port())
+        } else {
+            addr
+        }
+    }
+
+    /// An address as a client must be told it.
+    fn outward(self, addr: SocketAddr) -> SocketAddr {
+        if addr.ip() == self.relay_ip {
+            SocketAddr::new(self.external_ip, addr.port())
+        } else {
+            addr
+        }
     }
 }
 
@@ -716,6 +771,7 @@ mod tests {
             realm: REALM.to_owned(),
             secret: SECRET.to_vec(),
             relay_ip: ip,
+            external_ip: ip,
             lifetimes: Lifetimes::RFC,
         };
         (poll, Server::new(&config, b"nonce secret", relays))
@@ -1337,5 +1393,118 @@ mod tests {
         let stats = server.stats();
         assert_eq!(stats.no_channel, 1);
         assert_eq!(stats.to_peers, 1);
+    }
+
+    /// The public address of a server behind 1:1 NAT in these tests.
+    const EXTERNAL: [u8; 4] = [203, 0, 113, 10];
+
+    /// A server relaying on 127.0.0.1 that tells clients `EXTERNAL`.
+    fn server_behind_nat() -> (Poll, Server) {
+        let poll = Poll::new().unwrap();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let relays = Relays::new(ip, poll.registry().try_clone().unwrap(), 64 * 1024);
+        let config = Config {
+            realm: REALM.to_owned(),
+            secret: SECRET.to_vec(),
+            relay_ip: ip,
+            external_ip: IpAddr::from(EXTERNAL),
+            lifetimes: Lifetimes::RFC,
+        };
+        (poll, Server::new(&config, b"nonce secret", relays))
+    }
+
+    fn tuple_b() -> FiveTuple {
+        FiveTuple {
+            client: "203.0.113.8:40000".parse().unwrap(),
+            ..tuple()
+        }
+    }
+
+    fn send_as(server: &mut Server, tuple: FiveTuple, request: &[u8]) -> Vec<u8> {
+        let mut out = [0u8; MAX];
+        server
+            .handle(request, tuple, NOW, &mut out)
+            .unwrap()
+            .to_vec()
+    }
+
+    /// Allocates for `tuple`; returns its nonce and the relayed address
+    /// the client was told.
+    fn allocate_as(server: &mut Server, tuple: FiveTuple) -> (Vec<u8>, SocketAddr) {
+        let challenge = send_as(server, tuple, &allocate(&[1; 12], None, Some(PROTOCOL_UDP)));
+        let challenge = Message::parse(&challenge).unwrap();
+        let nonce = challenge
+            .attribute(AttributeType::NONCE)
+            .unwrap()
+            .value()
+            .to_vec();
+        let response = send_as(
+            server,
+            tuple,
+            &allocate(&ID, Some(&nonce), Some(PROTOCOL_UDP)),
+        );
+        let response = Message::parse(&response).unwrap();
+        let relayed = response.attribute(XOR_RELAYED_ADDRESS).unwrap();
+        let relayed = decode_xor_address(relayed.value(), &ID).unwrap();
+        (nonce, relayed)
+    }
+
+    #[test]
+    fn behind_nat_clients_are_told_the_external_address() {
+        let (_poll, mut server) = server_behind_nat();
+        let (_, told) = allocate_as(&mut server, tuple());
+        let bound = server.allocation(&tuple()).unwrap().relayed();
+        assert_eq!(told.ip(), IpAddr::from(EXTERNAL));
+        assert_eq!(bound.ip(), IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(told.port(), bound.port());
+    }
+
+    #[test]
+    fn behind_nat_two_clients_reach_each_other_on_this_machine() {
+        let (mut poll, mut server) = server_behind_nat();
+        let (nonce_a, a) = allocate_as(&mut server, tuple());
+        let (nonce_b, b) = allocate_as(&mut server, tuple_b());
+        let alice = client();
+        // Each names the other by the external address it was told.
+        let permit = |nonce: &[u8], peer: SocketAddr| {
+            authed(method::CREATE_PERMISSION, &alice, nonce, |w| {
+                w.add_xor_address(XOR_PEER_ADDRESS, peer).unwrap();
+            })
+        };
+        for (tuple, nonce, peer) in [(tuple(), &nonce_a, b), (tuple_b(), &nonce_b, a)] {
+            let response = send_as(&mut server, tuple, &permit(nonce, peer));
+            let class = Message::parse(&response).unwrap().message_type().class;
+            assert_eq!(class, Class::SuccessResponse);
+        }
+
+        // A sends to B's external address: it must not leave the machine.
+        let mut out = [0u8; MAX];
+        assert!(
+            server
+                .handle(&send_indication(b, b"hi"), tuple(), NOW, &mut out)
+                .is_none()
+        );
+        server.flush_to_peers();
+
+        // It arrives on B's relay socket (slot 1), and B is told it came
+        // from A's external address.
+        let mut events = mio::Events::with_capacity(8);
+        poll.poll(&mut events, Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let (mut batch, mut out) = (RecvBatch::new(), [0u8; MAX]);
+        let mut delivered = Vec::new();
+        server.relay_turn(1, NOW, &mut batch, &mut out, |packet, to| {
+            delivered.push((packet.to_vec(), *to));
+        });
+        assert_eq!(delivered.len(), 1);
+        let (packet, to) = &delivered[0];
+        assert_eq!(to, &tuple_b());
+        let indication = Message::parse(packet).unwrap();
+        let from = indication.attribute(XOR_PEER_ADDRESS).unwrap();
+        assert_eq!(
+            decode_xor_address(from.value(), indication.transaction_id()),
+            Ok(a)
+        );
+        assert_eq!(indication.attribute(DATA).unwrap().value(), b"hi");
     }
 }
