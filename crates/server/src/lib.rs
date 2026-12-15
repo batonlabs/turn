@@ -39,12 +39,15 @@ use mio::net::{TcpListener, UdpSocket};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::buffer::{human, set_buffers};
-pub use crate::hooks::{Credential, Hooks, KeyRequest, RestHooks};
+pub use crate::hooks::{
+    Allocation, Counts, Credential, EndReason, Event, Hooks, KeyRequest, Refusal, RestHooks, Usage,
+};
 pub use crate::options::Options;
 use crate::options::Tls;
 pub use crate::server::Config;
 use crate::stats::{Report, ReportSlot};
 pub use stun::{LONG_TERM_KEY_LEN, RestCredentials, long_term_key};
+pub use turn::Transport;
 
 /// Starts the workers and serves until one fails, with `hooks` deciding
 /// credentials.

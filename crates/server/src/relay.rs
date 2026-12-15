@@ -16,6 +16,7 @@ use mio::{Interest, Registry, Token};
 
 use crate::batch::SendBatch;
 use crate::buffer::{human, set_buffers};
+use crate::hooks::Counts;
 use crate::stats::Sent;
 
 /// The default relay ports: the dynamic range, as RFC 8656 (section
@@ -26,13 +27,31 @@ pub const DEFAULT_PORTS: RangeInclusive<u16> = 49152..=65535;
 /// try almost always works; this bounds the work when nearly full.
 const PORT_ATTEMPTS: usize = 32;
 
+/// One open relay socket.
+struct Relay {
+    socket: UdpSocket,
+    /// The relayed address it is bound to.
+    addr: SocketAddr,
+    /// What went through it so far.
+    traffic: Traffic,
+}
+
+/// Data relayed through one socket since it was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    /// Queued to go out to peers.
+    pub to_peers: Counts,
+    /// Received from peers and passed on to the client.
+    pub to_client: Counts,
+}
+
 /// The relay sockets of every allocation.
 pub struct Relays {
     /// The address relayed transport addresses are bound on.
     ip: IpAddr,
     registry: Registry,
-    /// Each open socket with the relayed address it is bound to.
-    slots: Vec<Option<(UdpSocket, SocketAddr)>>,
+    /// The open sockets.
+    slots: Vec<Option<Relay>>,
     /// Empty slots, reused before the `Vec` grows.
     free: Vec<usize>,
     /// Relayed address to slot, to close a socket when its allocation ends.
@@ -101,10 +120,15 @@ impl Relays {
             let slot = self.free.pop().unwrap_or(self.slots.len());
             self.registry
                 .register(&mut socket, token(slot), Interest::READABLE)?;
+            let relay = Some(Relay {
+                socket,
+                addr,
+                traffic: Traffic::default(),
+            });
             if slot == self.slots.len() {
-                self.slots.push(Some((socket, addr)));
+                self.slots.push(relay);
             } else {
-                self.slots[slot] = Some((socket, addr));
+                self.slots[slot] = relay;
             }
             self.by_addr.insert(addr, slot);
             return Ok(addr);
@@ -115,25 +139,38 @@ impl Relays {
         ))
     }
 
-    /// Deregisters and closes the socket bound to `addr`, if any.
-    pub fn close(&mut self, addr: SocketAddr) {
+    /// Deregisters and closes the socket bound to `addr`, if any, and
+    /// returns what went through it.
+    pub fn close(&mut self, addr: SocketAddr) -> Option<Traffic> {
         self.flush();
-        let Some(slot) = self.by_addr.remove(&addr) else {
-            return;
-        };
-        if let Some((mut socket, _)) = self.slots[slot].take() {
-            // Deregistering can only fail if the socket was never
-            // registered; closing it below is what matters.
-            let _ = self.registry.deregister(&mut socket);
-            self.free.push(slot);
-        }
+        let slot = self.by_addr.remove(&addr)?;
+        let mut relay = self.slots[slot].take()?;
+        // Deregistering can only fail if the socket was never registered;
+        // closing it is what matters.
+        let _ = self.registry.deregister(&mut relay.socket);
+        self.free.push(slot);
+        Some(relay.traffic)
     }
 
     /// The socket in `slot` (see [`slot`]) and the relayed
     /// address it is bound to.
     pub fn get(&self, slot: usize) -> Option<(&UdpSocket, SocketAddr)> {
-        let (socket, addr) = self.slots.get(slot)?.as_ref()?;
-        Some((socket, *addr))
+        let relay = self.slots.get(slot)?.as_ref()?;
+        Some((&relay.socket, relay.addr))
+    }
+
+    /// What went through the socket bound to `addr` so far.
+    pub fn traffic(&self, addr: SocketAddr) -> Option<Traffic> {
+        let slot = *self.by_addr.get(&addr)?;
+        Some(self.slots[slot].as_ref()?.traffic)
+    }
+
+    /// Adds `counts` to what the socket in `slot` passed on to its client.
+    pub fn delivered(&mut self, slot: usize, counts: Counts) {
+        if let Some(Some(relay)) = self.slots.get_mut(slot) {
+            relay.traffic.to_client.packets += counts.packets;
+            relay.traffic.to_client.bytes += counts.bytes;
+        }
     }
 
     /// Queues `data` for `peer`, to go out of the relay socket bound to
@@ -146,6 +183,9 @@ impl Relays {
         let Some(&slot) = self.by_addr.get(&relayed) else {
             return;
         };
+        if let Some(Some(relay)) = self.slots.get_mut(slot) {
+            relay.traffic.to_peers.add(data.len());
+        }
         if self.pending_slot != Some(slot) || self.pending.is_full() {
             self.flush();
             self.pending_slot = Some(slot);
@@ -158,7 +198,7 @@ impl Relays {
     pub fn flush(&mut self) {
         if let Some(slot) = self.pending_slot.take() {
             match self.slots.get(slot).and_then(Option::as_ref) {
-                Some((socket, _)) => self.sent.add(self.pending.flush(socket)),
+                Some(relay) => self.sent.add(self.pending.flush(&relay.socket)),
                 None => self.pending.clear(),
             }
         }

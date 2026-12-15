@@ -1,13 +1,31 @@
-//! What a program that embeds the server decides: whose credentials are
-//! valid.
+//! What a program that embeds the server decides, and what it is told.
 //!
-//! The server keeps the protocol; [`Hooks`] keeps the policy. The
-//! `turn-server` binary runs with [`RestHooks`], TURN REST credentials
-//! with one shared secret. A program with its own credentials (several
-//! secrets, a database of users) implements [`Hooks`] and passes it to
+//! The server keeps the protocol; [`Hooks`] keep the policy: whose
+//! credentials are valid, which allocations to accept, and what to do
+//! with the [`Event`]s the server reports, such as usage for metering.
+//! The `turn-server` binary runs with [`RestHooks`], TURN REST
+//! credentials with one shared secret. A program with its own
+//! credentials, quotas or billing implements [`Hooks`] and passes them to
 //! [`run`](crate::run).
+//!
+//! An allocation's life, as the hooks see it:
+//!
+//! ```text
+//! Allocate --> key() -- None --> 401
+//!                | Some
+//!         integrity, 437, 442 checked; relay socket opened
+//!                |
+//!            allocate() -- Err --> socket closed; 486, 403 or 508
+//!                | Ok                (no events follow)
+//!            Event::Allocated
+//!            Event::Usage            about once a minute
+//!            Event::Ended            exactly once
+//! ```
+//!
+//! Refresh, CreatePermission and ChannelBind only go through `key()`.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use stun::{LONG_TERM_KEY_LEN, RestCredentials};
 
@@ -25,6 +43,124 @@ pub trait Hooks: Send + Sync + 'static {
     /// more than one key could be right, try each with
     /// [`KeyRequest::verify`] and return the one that matches.
     fn key(&self, request: &KeyRequest<'_>) -> Option<Credential>;
+
+    /// Accepts or refuses an allocation. Called for an Allocate that
+    /// passed every check, once its relay socket is open.
+    ///
+    /// # Errors
+    ///
+    /// A [`Refusal`] closes the socket and answers with its error code.
+    ///
+    /// Accepting is followed by [`Event::Allocated`] and, in time, exactly
+    /// one [`Event::Ended`], so counting allocations here or on those
+    /// events cannot leak.
+    fn allocate(&self, allocation: &Allocation) -> Result<(), Refusal> {
+        let _ = allocation;
+        Ok(())
+    }
+
+    /// Something happened. Push the event to a channel and handle it on a
+    /// thread of your own; this runs on a worker thread.
+    fn event(&self, event: Event) {
+        let _ = event;
+    }
+}
+
+/// Why [`Hooks::allocate`] refused an allocation, which decides the
+/// error code the client gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// 486 Allocation Quota Reached: the user, or whoever it belongs to,
+    /// has as many allocations as allowed.
+    QuotaReached,
+    /// 403 Forbidden: this user may not allocate.
+    Forbidden,
+    /// 508 Insufficient Capacity: the server is full.
+    InsufficientCapacity,
+}
+
+/// One allocation, as the hooks see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Allocation {
+    /// The USERNAME it was created with. Shared, so events cost no copy.
+    pub username: Arc<str>,
+    /// Which secret the credentials came from; see [`Credential`].
+    pub secret_id: u64,
+    /// The client's address, as the server sees it.
+    pub client: SocketAddr,
+    /// How the client reaches the server; TLS counts as TCP.
+    pub transport: crate::Transport,
+    /// The relayed transport address, on this machine: unique while the
+    /// allocation lives.
+    pub relayed: SocketAddr,
+}
+
+/// What the server reports. More kinds may be added, so a `match` needs
+/// a `_` arm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    /// [`Hooks::allocate`] accepted an allocation.
+    Allocated {
+        /// The allocation.
+        allocation: Allocation,
+    },
+    /// Totals so far, about once a minute while the allocation lives.
+    Usage {
+        /// The allocation.
+        allocation: Allocation,
+        /// Its totals since it was created.
+        usage: Usage,
+    },
+    /// The allocation ended. Sent exactly once, with the final totals.
+    Ended {
+        /// The allocation.
+        allocation: Allocation,
+        /// Its totals since it was created.
+        usage: Usage,
+        /// Why it ended.
+        reason: EndReason,
+    },
+}
+
+/// Why an allocation ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EndReason {
+    /// Its lifetime ran out without a Refresh.
+    Expired,
+    /// The client deleted it with a Refresh of lifetime 0.
+    Deleted,
+    /// Its client's TCP or TLS connection closed.
+    ConnectionClosed,
+}
+
+/// An allocation's relayed traffic since it was created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// When it was created, in Unix seconds.
+    pub started_at: u64,
+    /// From the client, relayed to peers.
+    pub to_peers: Counts,
+    /// From peers, relayed to the client.
+    pub to_client: Counts,
+}
+
+/// Packets and bytes of application data, without TURN framing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Datagrams.
+    pub packets: u64,
+    /// Bytes in them.
+    pub bytes: u64,
+}
+
+impl Counts {
+    /// Counts one more datagram of `bytes` bytes.
+    pub(crate) fn add(&mut self, bytes: usize) {
+        self.packets += 1;
+        self.bytes += bytes as u64;
+    }
 }
 
 /// An authenticated request, as [`Hooks::key`] sees it.
@@ -84,7 +220,8 @@ pub struct Credential {
 /// TURN REST credentials with one shared secret: a username is
 /// `expiry:user`, its password `base64(HMAC-SHA1(secret, username))`.
 ///
-/// What `turn-server` runs with. Its one secret has `secret_id` 0.
+/// What `turn-server` runs with. Its one secret has `secret_id` 0; it
+/// accepts every allocation and ignores events.
 pub struct RestHooks {
     rest: RestCredentials,
 }

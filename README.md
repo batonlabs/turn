@@ -13,7 +13,7 @@ Work in progress. Nothing here is ready to use yet. See [VISION.md](VISION.md) f
 | [`crates/stun`](crates/stun) | STUN messages (RFC 8489): parsing and encoding, no I/O |
 | [`crates/turn`](crates/turn) | TURN (RFC 8656): methods, attributes, error codes, built on `stun`. No I/O |
 | [`crates/bench`](crates/bench) | Load generators and scripts for benchmarking TURN servers; method and results in its README |
-| [`crates/server`](crates/server) | The server binary, `turn-server`: STUN Binding and TURN relaying, clients over UDP, TCP or TLS |
+| [`crates/server`](crates/server) | The server, as a library and the `turn-server` binary: STUN Binding and TURN relaying, clients over UDP, TCP or TLS |
 
 ## Running
 
@@ -45,6 +45,36 @@ flags override: `turn-server --config turn-server.toml`. See
 | `--stats` | off | Print counters once a second: datagrams each way, and drops by reason |
 
 For production hosts (kernel limits, file descriptors, checking for drops), see [DEPLOYMENT.md](DEPLOYMENT.md).
+
+## Embedding
+
+The server is also a library, for a program with its own credentials,
+quotas or metering. It calls `run(options, hooks)` with `Hooks` of its own:
+
+```rust
+use batonlabs_turn_server::{Credential, Event, Hooks, KeyRequest, Refusal};
+
+struct MyHooks { /* secrets, quotas, a channel for events */ }
+
+impl Hooks for MyHooks {
+    /// The long-term key for a USERNAME, or None for 401. With several
+    /// candidates, try each with request.verify(&key).
+    fn key(&self, request: &KeyRequest<'_>) -> Option<Credential> { todo!() }
+
+    /// Accept an allocation, or refuse it: 486, 403 or 508.
+    fn allocate(&self, allocation: &batonlabs_turn_server::Allocation) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    /// Allocated, Usage (about once a minute) and Ended (exactly once,
+    /// with the final totals). Hand events to a thread of your own.
+    fn event(&self, event: Event) {}
+}
+```
+
+Hooks run on the worker threads, so they must never block. `turn-server`
+itself runs with `RestHooks`: one shared secret, every allocation
+accepted, events ignored.
 
 ## License
 

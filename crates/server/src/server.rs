@@ -6,6 +6,7 @@
 //! peers. Sending to clients is left to the caller, which owns the
 //! listening socket.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -24,8 +25,8 @@ use turn::{
 };
 
 use crate::batch::{BATCH, RecvBatch};
-use crate::hooks::{Hooks, KeyRequest};
-use crate::relay::Relays;
+use crate::hooks::{self, EndReason, Event, Hooks, KeyRequest, Refusal, Usage};
+use crate::relay::{Relays, Traffic};
 use crate::stats::Stats;
 
 /// Sent in the SOFTWARE attribute of every response.
@@ -33,6 +34,9 @@ const SOFTWARE: &[u8] = concat!("batonlabs-turn ", env!("CARGO_PKG_VERSION")).as
 
 /// How long a nonce stays valid, in seconds.
 const NONCE_LIFETIME: u64 = 3600;
+
+/// How often each allocation's usage is reported, in seconds.
+const USAGE_EVERY: u64 = 60;
 
 /// Comprehension-required attributes this server understands. A request
 /// with any other type below `0x8000` is rejected with 420.
@@ -55,6 +59,24 @@ const KNOWN_ATTRIBUTES: &[AttributeType] = &[
     XOR_RELAYED_ADDRESS,
     REQUESTED_TRANSPORT,
 ];
+
+/// An allocation the hooks accepted, and when its usage is next due.
+struct Metered {
+    allocation: hooks::Allocation,
+    started_at: u64,
+    next_report: u64,
+}
+
+impl Metered {
+    /// Its usage, given what went through its relay socket.
+    fn usage(&self, traffic: Traffic) -> Usage {
+        Usage {
+            started_at: self.started_at,
+            to_peers: traffic.to_peers,
+            to_client: traffic.to_client,
+        }
+    }
+}
 
 /// Settings that do not change while the server runs.
 #[derive(Clone, Debug)]
@@ -85,6 +107,8 @@ pub struct Server {
     auth: Authenticator,
     hooks: Arc<dyn Hooks>,
     allocations: Allocations,
+    /// Allocations the hooks accepted, by relayed address.
+    metered: HashMap<SocketAddr, Metered>,
     relays: Relays,
     stats: Stats,
 }
@@ -109,6 +133,7 @@ impl Server {
             auth: Authenticator::new(&config.realm, Nonces::new(nonce_secret, NONCE_LIFETIME)),
             hooks,
             allocations: Allocations::new(config.lifetimes),
+            metered: HashMap::new(),
             relays,
             stats: Stats::default(),
         }
@@ -219,6 +244,7 @@ impl Server {
             self.stats.no_allocation += count as u64;
             return more;
         };
+        let mut delivered = hooks::Counts::default();
         for i in 0..count {
             // Each datagram sits after room for a ChannelData header, so
             // the data never has to be copied to frame it.
@@ -237,8 +263,12 @@ impl Server {
                 data_indication(out, self.nat.outward(peer), &buf[CHANNEL_DATA_HEADER_LEN..])
             {
                 deliver(indication, tuple);
+            } else {
+                continue;
             }
+            delivered.add(len);
         }
+        self.relays.delivered(slot, delivered);
         more
     }
 
@@ -246,15 +276,40 @@ impl Server {
     /// TCP connection closed, and closes its relay socket.
     pub fn close_client(&mut self, tuple: &FiveTuple) {
         if let Some(allocation) = self.allocations.remove(tuple) {
-            self.relays.close(allocation.relayed());
+            self.end(allocation.relayed(), EndReason::ConnectionClosed);
         }
     }
 
     /// Deletes allocations that expired at `now` and closes their relay
-    /// sockets. Call it about once a second.
+    /// sockets, then reports the usage of those due. Call it about once a
+    /// second.
     pub fn expire(&mut self, now: u64) {
         for (_, allocation) in self.allocations.expire(now) {
-            self.relays.close(allocation.relayed());
+            self.end(allocation.relayed(), EndReason::Expired);
+        }
+        for metered in self.metered.values_mut() {
+            if now >= metered.next_report {
+                metered.next_report = now + USAGE_EVERY;
+                let traffic = self.relays.traffic(metered.allocation.relayed);
+                self.hooks.event(Event::Usage {
+                    allocation: metered.allocation.clone(),
+                    usage: metered.usage(traffic.unwrap_or_default()),
+                });
+            }
+        }
+    }
+
+    /// Closes the relay socket of an allocation that was just removed
+    /// and, if the hooks accepted it, reports its end.
+    fn end(&mut self, relayed: SocketAddr, reason: EndReason) {
+        let traffic = self.relays.close(relayed).unwrap_or_default();
+        if let Some(metered) = self.metered.remove(&relayed) {
+            let usage = metered.usage(traffic);
+            self.hooks.event(Event::Ended {
+                allocation: metered.allocation,
+                usage,
+                reason,
+            });
         }
     }
 
@@ -314,11 +369,14 @@ impl Server {
         let hooks = &*self.hooks;
         let realm = self.realm.as_str();
         let verify = |key: &[u8; 16]| request.verify_integrity(key).is_ok();
+        let mut secret_id = 0;
         let (username, key) = match self.auth.authenticate(request, tuple.client, now, |user| {
             // A USERNAME that is not UTF-8 cannot be anyone's.
             let user = core::str::from_utf8(user).ok()?;
             let request = KeyRequest::new(user, realm, tuple.client, now, &verify);
-            hooks.key(&request).map(|credential| credential.key)
+            let credential = hooks.key(&request)?;
+            secret_id = credential.secret_id;
+            Some(credential.key)
         }) {
             Authentication::Authenticated { username, key } => (username, key),
             Authentication::Rejected(rejection) => {
@@ -343,7 +401,8 @@ impl Server {
         }
 
         if request_method == method::ALLOCATE {
-            return self.allocate(request, tuple, username, now, &respond, out);
+            let user = (username, secret_id);
+            return self.allocate(request, tuple, user, now, &respond, out);
         }
         let Some(allocation) = self.allocations.get(&tuple) else {
             return respond.fail(out, error_code::ALLOCATION_MISMATCH, "Allocation Mismatch");
@@ -358,12 +417,13 @@ impl Server {
         }
     }
 
-    /// Handles an Allocate request (RFC 8656, section 7.2).
+    /// Handles an Allocate request (RFC 8656, section 7.2) from
+    /// `username`, whose credentials came from secret `secret_id`.
     fn allocate<'out>(
         &mut self,
         request: &Message<'_>,
         tuple: FiveTuple,
-        username: &[u8],
+        (username, secret_id): (&[u8], u64),
         now: u64,
         respond: &Responder<'_>,
         out: &'out mut [u8],
@@ -411,27 +471,59 @@ impl Server {
                 );
             }
         };
-        match self
+        let remaining = match self
             .allocations
             .create(tuple, relayed, username, id, requested, now)
         {
-            Ok(allocation) => {
-                let remaining = allocation.remaining(now);
-                allocated(
-                    respond,
-                    out,
-                    self.nat.outward(relayed),
-                    tuple.client,
-                    remaining,
-                )
-            }
+            Ok(allocation) => allocation.remaining(now),
             // Checked above, so this would be a bug: fail safely.
             Err(err) => {
                 eprintln!("allocation for {} failed: {err}", tuple.client);
                 self.relays.close(relayed);
-                respond.fail(out, ErrorCode::SERVER_ERROR, "Server Error")
+                return respond.fail(out, ErrorCode::SERVER_ERROR, "Server Error");
             }
+        };
+
+        let allocation = hooks::Allocation {
+            username: username.into(),
+            secret_id,
+            client: tuple.client,
+            transport: tuple.transport,
+            relayed,
+        };
+        if let Err(refusal) = self.hooks.allocate(&allocation) {
+            self.allocations.remove(&tuple);
+            self.relays.close(relayed);
+            let (code, reason) = match refusal {
+                Refusal::QuotaReached => (
+                    error_code::ALLOCATION_QUOTA_REACHED,
+                    "Allocation Quota Reached",
+                ),
+                Refusal::Forbidden => (error_code::FORBIDDEN, "Forbidden"),
+                Refusal::InsufficientCapacity => {
+                    (error_code::INSUFFICIENT_CAPACITY, "Insufficient Capacity")
+                }
+            };
+            return respond.fail(out, code, reason);
         }
+        self.hooks.event(Event::Allocated {
+            allocation: allocation.clone(),
+        });
+        self.metered.insert(
+            relayed,
+            Metered {
+                allocation,
+                started_at: now,
+                next_report: now + USAGE_EVERY,
+            },
+        );
+        allocated(
+            respond,
+            out,
+            self.nat.outward(relayed),
+            tuple.client,
+            remaining,
+        )
     }
 
     /// Handles a Refresh request (RFC 8656, section 8.2): extends the
@@ -450,7 +542,7 @@ impl Server {
         let seconds = match self.allocations.refresh(&tuple, requested, now) {
             Ok(Refreshed::Extended(seconds)) => seconds,
             Ok(Refreshed::Deleted(allocation)) => {
-                self.relays.close(allocation.relayed());
+                self.end(allocation.relayed(), EndReason::Deleted);
                 0
             }
             Err(_) => {
@@ -1538,6 +1630,175 @@ mod tests {
         let relayed = response.attribute(XOR_RELAYED_ADDRESS).unwrap();
         let relayed = decode_xor_address(relayed.value(), &ID).unwrap();
         (nonce, relayed)
+    }
+
+    /// Hooks with REST credentials that refuse allocations with `refuse`,
+    /// if set, and keep every event.
+    #[derive(Default)]
+    struct Recorder {
+        refuse: Option<Refusal>,
+        events: std::sync::Mutex<Vec<Event>>,
+    }
+
+    impl Hooks for Recorder {
+        fn key(&self, request: &KeyRequest<'_>) -> Option<crate::hooks::Credential> {
+            RestHooks::new(SECRET).key(request)
+        }
+
+        fn allocate(&self, _: &hooks::Allocation) -> Result<(), Refusal> {
+            self.refuse.map_or(Ok(()), Err)
+        }
+
+        fn event(&self, event: Event) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    impl Recorder {
+        fn take(&self) -> Vec<Event> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    /// A server with `hooks`, where alice asked for an allocation; returns
+    /// the nonce and the Allocate's error code, or 0 for success.
+    fn allocate_with(hooks: &Arc<Recorder>) -> (Poll, Server, Vec<u8>, u16) {
+        let (poll, mut server) = server_with(Arc::clone(hooks) as Arc<dyn Hooks>);
+        let nonce = challenge(&mut server);
+        let request = allocate(&ID, Some(&nonce), Some(PROTOCOL_UDP));
+        let status = code(&mut server, &client(), &request);
+        (poll, server, nonce, status)
+    }
+
+    fn alice_allocation(server: &Server) -> hooks::Allocation {
+        hooks::Allocation {
+            username: client().username.into(),
+            secret_id: 0,
+            client: tuple().client,
+            transport: Transport::Udp,
+            relayed: relayed_of(server),
+        }
+    }
+
+    #[test]
+    fn events_follow_an_allocation_and_count_its_traffic() {
+        let hooks = Arc::new(Recorder::default());
+        let (mut poll, mut server, nonce, status) = allocate_with(&hooks);
+        assert_eq!(status, 0);
+        let allocation = alice_allocation(&server);
+        assert_eq!(
+            hooks.take(),
+            [Event::Allocated {
+                allocation: allocation.clone()
+            }]
+        );
+
+        // Five bytes out to a peer, three back.
+        let peer = peer();
+        permit(&mut server, &nonce, peer.local_addr().unwrap());
+        assert!(
+            server
+                .handle(
+                    &send_indication(peer.local_addr().unwrap(), b"hello"),
+                    tuple(),
+                    NOW,
+                    &mut [0; MAX]
+                )
+                .is_none()
+        );
+        server.flush_to_peers();
+        peer.recv_from(&mut [0; MAX]).unwrap();
+        peer.send_to(b"hi!", allocation.relayed).unwrap();
+        assert_eq!(from_peers(&mut poll, &mut server).len(), 1);
+
+        let usage = Usage {
+            started_at: NOW,
+            to_peers: crate::hooks::Counts {
+                packets: 1,
+                bytes: 5,
+            },
+            to_client: crate::hooks::Counts {
+                packets: 1,
+                bytes: 3,
+            },
+        };
+        // Nothing is due before a minute has passed.
+        server.expire(NOW + USAGE_EVERY - 1);
+        assert_eq!(hooks.take(), []);
+        server.expire(NOW + USAGE_EVERY);
+        assert_eq!(
+            hooks.take(),
+            [Event::Usage {
+                allocation: allocation.clone(),
+                usage
+            }]
+        );
+
+        let delete = authed(method::REFRESH, &client(), &nonce, |w| {
+            w.add_attribute(LIFETIME, &lifetime(0)).unwrap();
+        });
+        assert_eq!(code(&mut server, &client(), &delete), 0);
+        assert_eq!(
+            hooks.take(),
+            [Event::Ended {
+                allocation,
+                usage,
+                reason: EndReason::Deleted
+            }]
+        );
+    }
+
+    #[test]
+    fn expiry_and_closed_connections_end_allocations_once() {
+        let hooks = Arc::new(Recorder::default());
+        let (_poll, mut server, _, _) = allocate_with(&hooks);
+        hooks.take();
+        server.expire(NOW + 3600);
+        server.expire(NOW + 3601);
+        let ended: Vec<_> = hooks
+            .take()
+            .into_iter()
+            .filter(|event| matches!(event, Event::Ended { .. }))
+            .collect();
+        assert!(matches!(
+            ended.as_slice(),
+            [Event::Ended {
+                reason: EndReason::Expired,
+                ..
+            }]
+        ));
+
+        let (_poll, mut server, _, _) = allocate_with(&hooks);
+        hooks.take();
+        server.close_client(&tuple());
+        server.close_client(&tuple());
+        assert!(matches!(
+            hooks.take().as_slice(),
+            [Event::Ended {
+                reason: EndReason::ConnectionClosed,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_refused_allocation_gets_its_error_and_no_events() {
+        for (refusal, expected) in [
+            (Refusal::QuotaReached, 486),
+            (Refusal::Forbidden, 403),
+            (Refusal::InsufficientCapacity, 508),
+        ] {
+            let hooks = Arc::new(Recorder {
+                refuse: Some(refusal),
+                ..Recorder::default()
+            });
+            let (_poll, mut server, _, status) = allocate_with(&hooks);
+            assert_eq!(status, expected);
+            assert_eq!(server.allocation_count(), 0);
+            assert_eq!(server.relay_count(), 0);
+            server.expire(NOW + 3600);
+            assert_eq!(hooks.take(), []);
+        }
     }
 
     #[test]
