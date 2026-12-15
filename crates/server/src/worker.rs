@@ -113,6 +113,11 @@ pub fn run(
         longest_pass = longest_pass.max(pass_started.elapsed());
 
         if now != last_expire {
+            if let Some(tcp) = &io.tcp {
+                for token in tcp.paused_listeners() {
+                    ready.push(token);
+                }
+            }
             server.expire(now);
             last_expire = now;
             if let Some(slot) = report {

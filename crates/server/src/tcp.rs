@@ -237,6 +237,9 @@ struct Listener {
     socket: TcpListener,
     local: SocketAddr,
     tls: Option<Arc<ServerConfig>>,
+    /// Accepting failed, out of file descriptors, say: retried once a
+    /// second (see [`Tcp::paused_listeners`]) rather than every pass.
+    paused: bool,
 }
 
 /// The TCP and TLS listeners and their connections, for one worker.
@@ -268,6 +271,7 @@ impl Tcp {
                 local: socket.local_addr()?,
                 socket,
                 tls,
+                paused: false,
             })
         };
         let plain = plain
@@ -292,9 +296,9 @@ impl Tcp {
     /// Returns whether more may be waiting.
     pub fn accept(&mut self, token: Token) -> bool {
         let listener = if token == TLS_LISTENER {
-            self.tls.as_ref()
+            self.tls.as_mut()
         } else {
-            self.plain.as_ref()
+            self.plain.as_mut()
         };
         let Some(listener) = listener else {
             return false;
@@ -302,13 +306,24 @@ impl Tcp {
         for _ in 0..ACCEPTS_PER_TURN {
             let (mut stream, client) = match listener.socket.accept() {
                 Ok(accepted) => accepted,
-                Err(err) if err.kind() == ErrorKind::WouldBlock => return false,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    listener.paused = false;
+                    return false;
+                }
                 Err(err) => {
-                    // Out of file descriptors, say: try again next pass.
-                    eprintln!("tcp accept failed: {err}");
-                    return true;
+                    // Out of file descriptors, say. Retrying every pass
+                    // would spin and fill the log: wait for the next tick.
+                    if !listener.paused {
+                        eprintln!("tcp accept failed, retrying once a second: {err}");
+                        listener.paused = true;
+                    }
+                    return false;
                 }
             };
+            if listener.paused {
+                eprintln!("tcp accepting again");
+                listener.paused = false;
+            }
             // Media must not wait for Nagle's algorithm to fill a segment.
             let _ = stream.set_nodelay(true);
             let index = self.free.pop().unwrap_or(self.connections.len());
@@ -359,6 +374,16 @@ impl Tcp {
             self.by_client.insert(client, index);
         }
         true
+    }
+
+    /// The listeners whose accepting failed, to give another turn once a
+    /// second. Readiness is edge-triggered, so connections left waiting
+    /// would not be reported again.
+    pub fn paused_listeners(&self) -> impl Iterator<Item = Token> {
+        [(TCP_LISTENER, &self.plain), (TLS_LISTENER, &self.tls)]
+            .into_iter()
+            .filter(|(_, listener)| listener.as_ref().is_some_and(|l| l.paused))
+            .map(|(token, _)| token)
     }
 
     /// Gives connection `index` one turn: sends what it has queued, reads
