@@ -14,3 +14,9 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+
+# A panic in a worker thread would leave the process running without it,
+# and that worker's clients unanswered. Stop the whole process instead,
+# as a failing worker already does, so a supervisor restarts it.
+[profile.release]
+panic = "abort"
