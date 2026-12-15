@@ -70,6 +70,7 @@ pub fn run(
             tcp_listener,
             tls_listener,
             poll.registry().try_clone()?,
+            config.limits.connections,
         )?)
     } else {
         None

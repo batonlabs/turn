@@ -145,9 +145,14 @@ with `cat /proc/sys/net/ipv4/udp_mem`.
 
 ## File descriptors
 
-Every allocation holds one socket, and so one file descriptor. Allow many:
-`LimitNOFILE=1048576` in the systemd unit, or `ulimit -n 1048576` in the
-shell that starts the server.
+Every allocation holds one socket, and so one file descriptor, as does
+every TCP or TLS connection. Allow many: `LimitNOFILE=1048576` in the
+systemd unit, or `ulimit -n 1048576` in the shell that starts the server.
+
+The limit should be well above `max-connections` plus the number of relay
+ports (16,384 for the default range): those are what clients can make the
+server hold. If descriptors run out anyway, the server stops accepting
+connections and retries once a second, logging it once.
 
 ## Checking for drops
 

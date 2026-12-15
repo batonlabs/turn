@@ -95,6 +95,47 @@ pub struct Config {
     pub relay_buffer: usize,
     /// Ports relay sockets are bound on.
     pub relay_ports: std::ops::RangeInclusive<u16>,
+    /// Caps on what clients can make the server hold.
+    pub limits: Limits,
+}
+
+/// Caps on what clients can make the server hold. Past one, the request
+/// that would cross it is refused with 508 Insufficient Capacity, or a
+/// new connection closed at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Open TCP and TLS connections, over the whole server.
+    pub connections: usize,
+    /// Allocations over the whole server; `None` for no limit but the
+    /// relay port range.
+    pub allocations: Option<usize>,
+    /// Live permissions per allocation.
+    pub permissions: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            connections: 20_000,
+            allocations: None,
+            permissions: 1000,
+        }
+    }
+}
+
+impl Limits {
+    /// The share of one of `workers` workers: the server-wide caps split
+    /// evenly, rounded up. The kernel spreads clients across workers by
+    /// hashing their addresses, so each sees about an even share.
+    #[must_use]
+    pub fn per_worker(self, workers: usize) -> Self {
+        let workers = workers.max(1);
+        Self {
+            connections: self.connections.div_ceil(workers),
+            allocations: self.allocations.map(|max| max.div_ceil(workers)),
+            permissions: self.permissions,
+        }
+    }
 }
 
 /// Everything one event loop needs to answer requests.
@@ -107,6 +148,8 @@ pub struct Server {
     auth: Authenticator,
     hooks: Arc<dyn Hooks>,
     allocations: Allocations,
+    /// Most allocations this worker holds; `None` for no limit.
+    max_allocations: Option<usize>,
     /// Allocations the hooks accepted, by relayed address.
     metered: HashMap<SocketAddr, Metered>,
     relays: Relays,
@@ -132,7 +175,9 @@ impl Server {
             },
             auth: Authenticator::new(&config.realm, Nonces::new(nonce_secret, NONCE_LIFETIME)),
             hooks,
-            allocations: Allocations::new(config.lifetimes),
+            allocations: Allocations::new(config.lifetimes)
+                .with_max_permissions(config.limits.permissions),
+            max_allocations: config.limits.allocations,
             metered: HashMap::new(),
             relays,
             stats: Stats::default(),
@@ -460,6 +505,16 @@ impl Server {
             return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
         };
 
+        if self
+            .max_allocations
+            .is_some_and(|max| self.allocations.len() >= max)
+        {
+            return respond.fail(
+                out,
+                error_code::INSUFFICIENT_CAPACITY,
+                "Insufficient Capacity",
+            );
+        }
         let relayed = match self.relays.open() {
             Ok(relayed) => relayed,
             Err(err) => {
@@ -724,6 +779,11 @@ fn fail_with<'out>(
         AllocationError::ChannelConflict => {
             respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request")
         }
+        AllocationError::TooManyPermissions => respond.fail(
+            out,
+            error_code::INSUFFICIENT_CAPACITY,
+            "Insufficient Capacity",
+        ),
         AllocationError::NotFound | AllocationError::Exists | AllocationError::RelayedInUse => {
             respond.fail(out, error_code::ALLOCATION_MISMATCH, "Allocation Mismatch")
         }
@@ -887,6 +947,10 @@ mod tests {
     }
 
     fn server_with(hooks: Arc<dyn Hooks>) -> (Poll, Server) {
+        server_limited(hooks, Limits::default())
+    }
+
+    fn server_limited(hooks: Arc<dyn Hooks>, limits: Limits) -> (Poll, Server) {
         let poll = Poll::new().unwrap();
         let ip = IpAddr::from([127, 0, 0, 1]);
         let relays = Relays::new(
@@ -902,6 +966,7 @@ mod tests {
             lifetimes: Lifetimes::RFC,
             relay_buffer: 64 * 1024,
             relay_ports: crate::relay::DEFAULT_PORTS,
+            limits,
         };
         (poll, Server::new(&config, b"nonce secret", relays, hooks))
     }
@@ -1058,6 +1123,45 @@ mod tests {
         // A secret the hooks do not have: 401.
         let response = send_as(&mut server, tuple_b(), &request(&user(b"third")));
         assert_eq!(error_code_of(&Message::parse(&response).unwrap()), 401);
+    }
+
+    #[test]
+    fn allocations_and_permissions_stop_at_their_limits() {
+        let limits = Limits {
+            allocations: Some(1),
+            permissions: 1,
+            ..Limits::default()
+        };
+        let (_poll, mut server) = server_limited(Arc::new(RestHooks::new(SECRET)), limits);
+        let nonce = challenge(&mut server);
+        let alice = client();
+        let request = allocate(&ID, Some(&nonce), Some(PROTOCOL_UDP));
+        assert_eq!(code(&mut server, &alice, &request), 0);
+        // A second client, with a nonce of its own: the server is full.
+        let challenge = send_as(
+            &mut server,
+            tuple_b(),
+            &allocate(&[1; 12], None, Some(PROTOCOL_UDP)),
+        );
+        let challenge = Message::parse(&challenge).unwrap();
+        let nonce_b = challenge.attribute(AttributeType::NONCE).unwrap().value();
+        let request_b = allocate(&ID, Some(nonce_b), Some(PROTOCOL_UDP));
+        let response = send_as(&mut server, tuple_b(), &request_b);
+        assert_eq!(error_code_of(&Message::parse(&response).unwrap()), 508);
+        assert_eq!(server.relay_count(), 1);
+
+        let permit = |last: u8| {
+            authed(method::CREATE_PERMISSION, &alice, &nonce, |w| {
+                w.add_xor_address(
+                    XOR_PEER_ADDRESS,
+                    SocketAddr::from(([198, 51, 100, last], 9)),
+                )
+                .unwrap();
+            })
+        };
+        assert_eq!(code(&mut server, &alice, &permit(1)), 0);
+        assert_eq!(code(&mut server, &alice, &permit(1)), 0);
+        assert_eq!(code(&mut server, &alice, &permit(2)), 508);
     }
 
     #[test]
@@ -1589,6 +1693,7 @@ mod tests {
             lifetimes: Lifetimes::RFC,
             relay_buffer: 64 * 1024,
             relay_ports: crate::relay::DEFAULT_PORTS,
+            limits: Limits::default(),
         };
         (
             poll,

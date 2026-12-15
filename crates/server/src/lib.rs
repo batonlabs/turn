@@ -44,7 +44,7 @@ pub use crate::hooks::{
 };
 pub use crate::options::Options;
 use crate::options::Tls;
-pub use crate::server::Config;
+pub use crate::server::{Config, Limits};
 use crate::stats::{Report, ReportSlot};
 pub use stun::{LONG_TERM_KEY_LEN, RestCredentials, long_term_key};
 pub use turn::Transport;
@@ -116,7 +116,9 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
     // all of them.
     let mut nonce_secret = [0u8; 32];
     getrandom::fill(&mut nonce_secret).map_err(io::Error::other)?;
-    let config = Arc::new(config);
+    // Each worker holds its share of the server-wide limits.
+    let limits = config.limits.per_worker(threads);
+    let config = Arc::new(Config { limits, ..config });
     let hooks: Arc<dyn Hooks> = Arc::new(hooks);
     let reports: Arc<[Mutex<Report>]> = (0..threads).map(|_| Mutex::default()).collect();
 

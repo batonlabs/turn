@@ -39,5 +39,12 @@ tls-listening-port = 0
 listener-buffer = "8M"
 relay-buffer = "512K"
 
+# Caps on what clients can make the server hold; past one, requests get
+# 508 Insufficient Capacity and new connections are closed. Connections
+# and allocations are for the whole server, split evenly across workers.
+max-connections = 20000
+# max-allocations = 10000   # default: no limit but the relay port range
+max-permissions = 1000      # per allocation
+
 # Print counters once a second.
 stats = false

@@ -262,15 +262,21 @@ pub struct Tcp {
     by_client: HashMap<SocketAddr, usize>,
     /// Connections with newly queued bytes, to flush after a relay turn.
     dirty: Vec<usize>,
+    /// Most connections open at once; past it, new ones are closed.
+    max_connections: usize,
+    /// Set while at `max_connections`, so that is logged once.
+    full: bool,
 }
 
 impl Tcp {
     /// Registers the listeners with `registry`: `plain` under
-    /// [`TCP_LISTENER`], `tls` under [`TLS_LISTENER`].
+    /// [`TCP_LISTENER`], `tls` under [`TLS_LISTENER`]. At most
+    /// `max_connections` are kept open at once.
     pub fn new(
         plain: Option<TcpListener>,
         tls: Option<(TcpListener, Arc<ServerConfig>)>,
         registry: Registry,
+        max_connections: usize,
     ) -> io::Result<Self> {
         let listen = |mut socket: TcpListener, token, tls| -> io::Result<Listener> {
             registry.register(&mut socket, token, Interest::READABLE)?;
@@ -295,6 +301,8 @@ impl Tcp {
             free: Vec::new(),
             by_client: HashMap::new(),
             dirty: Vec::new(),
+            max_connections,
+            full: false,
         })
     }
 
@@ -331,6 +339,17 @@ impl Tcp {
                 eprintln!("tcp accepting again");
                 listener.paused = false;
             }
+            // Full: close it at once, so the client can go elsewhere
+            // rather than wait in the kernel's queue.
+            let open = self.connections.len() - self.free.len();
+            if open >= self.max_connections {
+                if !self.full {
+                    eprintln!("tcp connections at the limit ({open}): closing new ones");
+                    self.full = true;
+                }
+                continue;
+            }
+            self.full = false;
             // Media must not wait for Nagle's algorithm to fill a segment.
             let _ = stream.set_nodelay(true);
             let index = self.free.pop().unwrap_or(self.connections.len());
@@ -564,6 +583,7 @@ mod tests {
                 lifetimes: Lifetimes::RFC,
                 relay_buffer: 64 * 1024,
                 relay_ports: crate::relay::DEFAULT_PORTS,
+                limits: crate::server::Limits::default(),
             };
             crate::worker::run(
                 udp,
@@ -691,7 +711,7 @@ mod tests {
         let listener = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = listener.local_addr().unwrap();
         let registry = || poll.registry().try_clone().unwrap();
-        let mut tcp = super::Tcp::new(Some(listener), None, registry()).unwrap();
+        let mut tcp = super::Tcp::new(Some(listener), None, registry(), 10).unwrap();
         let ip = IpAddr::from([127, 0, 0, 1]);
         let config = Config {
             realm: REALM.to_owned(),
@@ -700,6 +720,7 @@ mod tests {
             lifetimes: Lifetimes::RFC,
             relay_buffer: 64 * 1024,
             relay_ports: crate::relay::DEFAULT_PORTS,
+            limits: crate::server::Limits::default(),
         };
         let relays =
             crate::relay::Relays::new(ip, registry(), 64 * 1024, config.relay_ports.clone());
@@ -722,6 +743,28 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn closes_new_connections_past_the_limit() {
+        let mut poll = mio::Poll::new().unwrap();
+        let listener = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry = poll.registry().try_clone().unwrap();
+        let mut tcp = super::Tcp::new(Some(listener), None, registry, 1).unwrap();
+
+        let first = std::net::TcpStream::connect(addr).unwrap();
+        let mut second = std::net::TcpStream::connect(addr).unwrap();
+        let mut events = mio::Events::with_capacity(8);
+        poll.poll(&mut events, Some(Duration::from_secs(2)))
+            .unwrap();
+        tcp.accept(super::TCP_LISTENER, 0);
+        assert_eq!(tcp.len(), 1);
+        second
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert!(matches!(second.read(&mut [0; 1]), Ok(0) | Err(_)));
+        drop(first);
     }
 
     #[test]

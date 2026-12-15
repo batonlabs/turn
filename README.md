@@ -42,6 +42,9 @@ flags override: `turn-server --config turn-server.toml`. See
 | `--threads` | one per core on Linux, 1 elsewhere | Worker threads, each with its own listening socket (`SO_REUSEPORT`) |
 | `--no-tcp` | TCP on | Don't listen for TURN over TCP (on the same address as UDP) |
 | `--tls-listen`, `--cert`, `--key` | off | TURN over TLS on this address (usually `0.0.0.0:443`), with this certificate chain and private key (PEM) |
+| `--max-connections` | `20000` | Open TCP and TLS connections; past it, new ones are closed at once. A connection with no allocation for 30 s is closed anyway |
+| `--max-allocations` | no limit but the port range | Allocations; past it, Allocate gets 508 |
+| `--max-permissions` | `1000` | Live permissions per allocation; past it, CreatePermission and ChannelBind get 508 |
 | `--stats` | off | Print counters once a second: datagrams each way, and drops by reason |
 
 For production hosts (kernel limits, file descriptors, checking for drops), see [DEPLOYMENT.md](DEPLOYMENT.md).

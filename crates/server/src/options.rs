@@ -16,14 +16,15 @@ use turn::Lifetimes;
 
 use crate::buffer::parse_size;
 use crate::relay::DEFAULT_PORTS;
-use crate::server::Config;
+use crate::server::{Config, Limits};
 
 /// How to run it.
 pub const USAGE: &str = "\
 usage: TURN_SECRET=... turn-server [--config FILE] [--listen ADDR] [--relay-ip IP]
          [--external-ip IP] [--realm REALM] [--min-port N] [--max-port N]
          [--listener-buffer SIZE] [--relay-buffer SIZE] [--threads N] [--no-tcp]
-         [--tls-listen ADDR --cert PEM --key PEM] [--stats]";
+         [--tls-listen ADDR --cert PEM --key PEM] [--max-connections N]
+         [--max-allocations N] [--max-permissions N] [--stats]";
 
 /// Default STUN/TURN port (RFC 8489, section 18.6).
 const DEFAULT_PORT: u16 = 3478;
@@ -94,6 +95,9 @@ struct File {
     listener_buffer: Option<Size>,
     relay_buffer: Option<Size>,
     stats: Option<bool>,
+    max_connections: Option<usize>,
+    max_allocations: Option<usize>,
+    max_permissions: Option<usize>,
 }
 
 /// A size in the file: bytes, or text such as `"512K"` or `"8M"`.
@@ -181,6 +185,17 @@ pub fn parse(
     if threads == 0 {
         return Err(invalid("threads must be at least 1"));
     }
+    let defaults = Limits::default();
+    let limits = Limits {
+        connections: file.max_connections.unwrap_or(defaults.connections),
+        allocations: file.max_allocations.or(defaults.allocations),
+        permissions: file.max_permissions.unwrap_or(defaults.permissions),
+    };
+    if limits.permissions == 0 || limits.allocations == Some(0) {
+        return Err(invalid(
+            "max-allocations and max-permissions must be at least 1",
+        ));
+    }
 
     Ok(Options {
         listen,
@@ -200,6 +215,7 @@ pub fn parse(
             lifetimes: Lifetimes::RFC,
             relay_buffer: size("relay-buffer", file.relay_buffer, DEFAULT_RELAY_BUFFER)?,
             relay_ports: ports,
+            limits,
         },
         secret: env_secret
             .or(file.static_auth_secret)
@@ -249,6 +265,9 @@ fn apply_flags(args: &[String], file: &mut File) -> io::Result<Flags> {
                     "--listener-buffer" => file.listener_buffer = Some(Size::Text(value.clone())),
                     "--relay-buffer" => file.relay_buffer = Some(Size::Text(value.clone())),
                     "--tls-listen" => flags.tls_listen = Some(parse_value(flag, value)?),
+                    "--max-connections" => file.max_connections = Some(parse_value(flag, value)?),
+                    "--max-allocations" => file.max_allocations = Some(parse_value(flag, value)?),
+                    "--max-permissions" => file.max_permissions = Some(parse_value(flag, value)?),
                     "--cert" => flags.cert = Some(value.clone()),
                     "--key" => flags.key = Some(value.clone()),
                     _ => return Err(invalid(format!("unknown flag {flag}\n{USAGE}"))),
@@ -321,6 +340,7 @@ mod tests {
         assert_eq!(options.threads, 4);
         assert!(options.tcp && !options.stats && options.tls.is_none());
         assert_eq!(options.secret.as_deref(), Some(&b"s"[..]));
+        assert_eq!(options.config.limits, Limits::default());
     }
 
     #[test]
@@ -340,6 +360,9 @@ mod tests {
             tls-listening-port = 443
             cert = "/etc/fullchain.pem"
             pkey = "/etc/privkey.pem"
+            max-connections = 500
+            max-allocations = 2000
+            max-permissions = 64
         "#;
         let options = parse_with(&["--config", "turn.toml"], file, Some("s")).unwrap();
         assert_eq!(options.listen, "10.0.0.5:3479".parse().unwrap());
@@ -352,6 +375,14 @@ mod tests {
         assert!(!options.tcp && options.stats);
         assert_eq!(options.listener_buffer, 4 * 1024 * 1024);
         assert_eq!(options.config.relay_buffer, 262_144);
+        assert_eq!(
+            options.config.limits,
+            Limits {
+                connections: 500,
+                allocations: Some(2000),
+                permissions: 64,
+            }
+        );
         assert_eq!(
             options.tls,
             Some(Tls {

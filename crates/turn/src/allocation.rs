@@ -197,6 +197,8 @@ pub struct Allocations {
     /// Data from a peer arrives on a relayed address; this finds whose it is.
     by_relayed: HashMap<SocketAddr, FiveTuple>,
     lifetimes: Lifetimes,
+    /// Most live permissions one allocation may hold; `None` for no limit.
+    max_permissions: Option<usize>,
 }
 
 impl Allocations {
@@ -207,7 +209,17 @@ impl Allocations {
             by_tuple: HashMap::new(),
             by_relayed: HashMap::new(),
             lifetimes,
+            max_permissions: None,
         }
+    }
+
+    /// Limits each allocation to `max` live permissions. Without a limit,
+    /// an authenticated client could grow its table without bound, one
+    /// CreatePermission at a time.
+    #[must_use]
+    pub fn with_max_permissions(mut self, max: usize) -> Self {
+        self.max_permissions = Some(max);
+        self
     }
 
     /// Creates an allocation for `tuple` on the relayed address the
@@ -304,8 +316,10 @@ impl Allocations {
     /// # Errors
     ///
     /// [`AllocationError::NotFound`] if `tuple` has no allocation (437),
-    /// or [`AllocationError::PeerFamilyMismatch`] if a peer is IPv4 and
-    /// the relayed address IPv6, or the other way round (443).
+    /// [`AllocationError::PeerFamilyMismatch`] if a peer is IPv4 and the
+    /// relayed address IPv6, or the other way round (443), or
+    /// [`AllocationError::TooManyPermissions`] if the new ones would take
+    /// it past its limit (508).
     pub fn create_permissions<I>(
         &mut self,
         tuple: &FiveTuple,
@@ -324,6 +338,21 @@ impl Allocations {
         let relayed_is_v4 = allocation.relayed.is_ipv4();
         if peers.clone().any(|peer| peer.is_ipv4() != relayed_is_v4) {
             return Err(AllocationError::PeerFamilyMismatch);
+        }
+        if let Some(max) = self.max_permissions {
+            // New IPs, each counted once: a request carries a handful.
+            let new = peers
+                .clone()
+                .enumerate()
+                .filter(|&(i, peer)| {
+                    !allocation.permissions.contains_key(&peer)
+                        && !peers.clone().take(i).any(|earlier| earlier == peer)
+                })
+                .count();
+            // Expired permissions count until the next `expire`.
+            if allocation.permissions.len() + new > max {
+                return Err(AllocationError::TooManyPermissions);
+            }
         }
         let expires_at = now + u64::from(PERMISSION_LIFETIME);
         for peer in peers {
@@ -344,9 +373,11 @@ impl Allocations {
     ///
     /// [`AllocationError::NotFound`] if `tuple` has no allocation (437),
     /// [`AllocationError::PeerFamilyMismatch`] if the peer's family
-    /// differs from the relayed address (443), or
+    /// differs from the relayed address (443),
     /// [`AllocationError::ChannelConflict`] if the channel or the peer
-    /// is bound to something else (400). On error nothing changes.
+    /// is bound to something else (400), or
+    /// [`AllocationError::TooManyPermissions`] if the peer's IP would take
+    /// it past its permission limit (508). On error nothing changes.
     pub fn bind_channel(
         &mut self,
         tuple: &FiveTuple,
@@ -369,6 +400,12 @@ impl Allocations {
                 .is_some_and(|bound| bound != channel)
         {
             return Err(AllocationError::ChannelConflict);
+        }
+        if let Some(max) = self.max_permissions {
+            let new = usize::from(!allocation.permissions.contains_key(&peer.ip()));
+            if allocation.permissions.len() + new > max {
+                return Err(AllocationError::TooManyPermissions);
+            }
         }
 
         // Anything still recorded for this channel or peer is either this
@@ -450,6 +487,8 @@ impl Allocations {
 pub enum AllocationError {
     /// The 5-tuple already has an allocation.
     Exists,
+    /// The allocation has as many live permissions as allowed.
+    TooManyPermissions,
     /// The 5-tuple has no allocation.
     NotFound,
     /// Another allocation already owns the relayed address.
@@ -470,6 +509,7 @@ impl core::fmt::Display for AllocationError {
             Self::RelayedInUse => "the relayed address belongs to another allocation",
             Self::PeerFamilyMismatch => "the peer address family differs from the relayed address",
             Self::ChannelConflict => "the channel or the peer is bound to something else",
+            Self::TooManyPermissions => "the allocation has as many permissions as allowed",
         })
     }
 }
@@ -693,6 +733,38 @@ mod tests {
         let allocation = table.get(&tuple(5000)).unwrap();
         assert_eq!(allocation.permissions.len(), 1);
         assert!(allocation.is_permitted(ip(3), NOW + 300));
+    }
+
+    #[test]
+    fn permissions_stop_at_the_limit_all_or_nothing() {
+        let mut table = with_allocation().with_max_permissions(3);
+        let alice = tuple(5000);
+        // A repeated IP and a refreshed one count once.
+        table
+            .create_permissions(&alice, [ip(2), ip(2)], NOW)
+            .unwrap();
+        table
+            .create_permissions(&alice, [ip(2), ip(3)], NOW)
+            .unwrap();
+        // Two new ones would make four: neither is installed.
+        assert_eq!(
+            table.create_permissions(&alice, [ip(4), ip(5)], NOW),
+            Err(AllocationError::TooManyPermissions)
+        );
+        assert!(!table.get(&alice).unwrap().is_permitted(ip(4), NOW));
+        // ChannelBind installs one too: the third fits, a fourth does not.
+        table
+            .bind_channel(&alice, channel(0x4000), peer(4, 4000), NOW)
+            .unwrap();
+        assert_eq!(
+            table.bind_channel(&alice, channel(0x4001), peer(5, 4000), NOW),
+            Err(AllocationError::TooManyPermissions)
+        );
+        // Once expired permissions are dropped, there is room again.
+        table.expire(NOW + 300);
+        table
+            .create_permissions(&alice, [ip(5)], NOW + 300)
+            .unwrap();
     }
 
     fn channel(value: u16) -> ChannelNumber {
