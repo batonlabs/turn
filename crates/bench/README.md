@@ -1,138 +1,174 @@
 # batonlabs-turn-bench
 
-Load generators for benchmarking a TURN server over UDP, and the scripts
-that run them. They work with any TURN server that accepts TURN REST
-credentials, not just this one.
+Load generators for benchmarking TURN servers over UDP, and the scripts
+that run them. They drive any TURN server that accepts TURN REST
+(shared-secret) credentials, not just turn-server.
 
-| Tool | What it measures |
+| Tool | Measures |
 |---|---|
-| `single` | One allocation, one stream, paced or flat out: how fast a single allocation can go |
-| `multi` | Many allocations at a steady rate each, the shape of real traffic, plus how fast the server answers STUN requests meanwhile |
+| `single` | One allocation, one stream, paced or flat out |
+| `multi` | Many allocations at a steady rate each, plus how fast the server answers STUN requests meanwhile |
 
-Both send ChannelData, the path that carries media once a channel is bound.
+Every test sends ChannelData, the path media takes once a channel is bound.
+`single` has three shapes:
 
 ```text
-out: client --ChannelData--> listener --> relay socket --> peer
-in:  peer --> relay socket --> listener --ChannelData--> client
+out:  client ──ChannelData──► server ──► peer
+in:   peer ──► server ──ChannelData──► client
+pair: client A ──ChannelData──► server ──ChannelData──► client B
 ```
 
-## Running
+`out` and `in` relay to an ordinary UDP peer, the way a browser reaches an
+SFU or a peer with a direct candidate. In `pair` the peer is another TURN
+client of the same server.
 
-The scripts need Linux: they pin the server and the load to separate
-cores with `taskset`, and read CPU time and drop counters from `/proc`.
-On a Mac, Docker's Linux VM works:
+## Quick start
+
+The scripts need Linux: they pin the server and the load to different
+cores with `taskset` and read CPU time and drop counters from `/proc`. On a
+Mac, Docker's Linux VM works:
 
 ```sh
-# A privileged container on the VM's own network, so the kernel limits
-# below can be raised.
 docker run -d --name turnbench --privileged --network host \
   -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/target rust:slim sleep infinity
 docker exec turnbench sh -c 'apt-get update && apt-get install -y procps iproute2 linux-perf'
 docker exec turnbench sh -c 'echo 8388608 > /proc/sys/net/core/rmem_max; echo 8388608 > /proc/sys/net/core/wmem_max'
 docker exec turnbench cargo build --release -p batonlabs-turn-server -p batonlabs-turn-bench
-
-# Single allocation at 300k pps, then flat out.
-docker exec -e SERVER_BIN=/target/release/turn-server -e BIN_DIR=/target/release \
-  turnbench crates/bench/scripts/single.sh out 1200 300000 0
-
-# 1000 allocations at 200 and 1200 pps each, peers to clients.
-docker exec -e SERVER_BIN=/target/release/turn-server -e BIN_DIR=/target/release \
-  turnbench crates/bench/scripts/multi.sh in 1000 1200 200 1200
 ```
 
-`scripts/profile.sh` runs `multi` under `perf` and prints where the
-server's time goes.
-
-### Other TURN servers
-
-`SERVER_CMD` replaces turn-server with any command that serves TURN over
-UDP on `127.0.0.1:3478`. It runs pinned to the same core. For coturn,
-with the config in `servers/` that sets it up the same way (UDP only,
-shared secret `bench-secret`, relaying on loopback):
+Then run the scripts with the binaries' location:
 
 ```sh
-docker exec turnbench sh -c 'apt-get install -y coturn'
-docker exec -e SERVER_CMD="turnserver -c /src/crates/bench/servers/coturn.conf" \
-  -e BIN_DIR=/target/release turnbench crates/bench/scripts/single.sh out 1200 300000 0
+B="-e SERVER_BIN=/target/release/turn-server -e BIN_DIR=/target/release"
+
+# One allocation at 300k pps, then flat out, client to peer.
+docker exec $B turnbench crates/bench/scripts/single.sh out 1200 300000 0
+
+# 1000 allocations at 200 and 1200 pps each, peers to clients.
+docker exec $B turnbench crates/bench/scripts/multi.sh in 1000 1200 200 1200
+
+# Where the server's time goes, with perf.
+docker exec $B turnbench crates/bench/scripts/profile.sh in 1000 800
 ```
 
-`SECRET` sets the shared secret the load generator signs credentials
-with (default `bench-secret`). `BENCH_USER_PREFIX` is put in front of
-each username, for servers that expect more in it than a user name.
+The privileged container on the VM's own network is what allows raising
+`rmem_max`: the server asks for 8 MiB socket buffers and gets far less
+without it.
 
-## Reading the results
+## Benchmarking other servers
+
+`SERVER_CMD` replaces turn-server with any command that serves TURN over
+UDP on `127.0.0.1:3478`, started on the same pinned core. `SECRET` sets the
+shared secret the load generator signs credentials with (default
+`bench-secret`), and `BENCH_USER_PREFIX` goes in front of each username for
+servers that expect more in it.
+
+| Server | Setup | `SERVER_CMD` |
+|---|---|---|
+| coturn | `apt-get install coturn` | `turnserver -c crates/bench/servers/coturn.conf` |
+| Pion | build `servers/pion/main.go` (instructions inside) | `pion-bench-rest -public-ip 127.0.0.1 -authSecret bench-secret -realm batonlabs` |
+| turn-rs | build with `--no-default-features --features udp` | `turn-server --config crates/bench/servers/turn-rs.toml` |
+
+Each is configured like turn-server: plain UDP only, shared-secret
+credentials, relaying on loopback, logging off.
+
+## Reading the output
 
 Each script starts a fresh server pinned to core 0 and runs the load on
 cores 2–9. For every rate it prints:
 
-- **server CPU**: of its one core, measured over 5 steady seconds;
-- **offered / delivered**: what the load generator sent and received,
-  averaged per second after a second of warm-up;
-- **Binding answered in** (`multi`): a prober sends a Binding request
-  every 10 ms. Binding is handled on the listening socket like every
-  client request, so this shows whether the server keeps answering
-  clients while relaying the load;
-- **server `--stats`** (`multi`): the server's own count of datagrams
-  each way, its drops by reason, and its longest event-loop pass.
+| Field | Meaning |
+|---|---|
+| server CPU | Share of its one core, over 5 steady seconds |
+| offered / delivered | Datagrams per second the load generator sent and received, after a second of warm-up |
+| kernel drops | Datagrams the kernel dropped because a receive buffer was full, anywhere on the machine |
+| Binding answered in (`multi`) | Round trip of a Binding request sent every 10 ms. Binding is handled where every client request is, so this shows whether the server keeps answering clients under load |
+| server `--stats` (`multi`, turn-server only) | The server's own counts each way, drops by reason, and its longest event-loop pass |
 
-When "delivered" and the server's own `peers->clients` count disagree,
-believe the server: past a few hundred thousand pps the load generator's
-receivers are the bottleneck, not the server.
+When "delivered" and turn-server's own `peers->clients` count disagree,
+believe the server: past about 400k pps the load generator's receivers fall
+behind and drop datagrams themselves.
 
 ## Pitfalls this setup avoids
 
-- **Loopback wake-ups.** On loopback, the kernel delivers a datagram
-  inside the sender's system call, and waking a receiver that is asleep
-  in `epoll` is billed to the sender, the server. Profiling showed that
-  take 46% of the server's time with 1000 allocations. A real network
-  card takes that cost off the server, so `multi`'s receivers busy-poll
-  instead of sleeping (`BUSY=0` turns that off).
-- **Bursty pacing.** Sleeping between sends oversleeps and then catches up
-  in bursts, which overflows socket buffers. The tools sleep for most of
-  the wait and spin for the last stretch, so offered load is smooth.
-- **The load generator's own buffers.** Its sockets ask for 8 MiB buffers,
-  so drops are the server's, not the harness's.
-- **Stale allocations.** Clients delete their allocations at the end. A
-  later run that reuses a port would otherwise get 437, correctly.
+| Pitfall | What the tools do |
+|---|---|
+| **Loopback wake-ups.** On loopback the kernel delivers a datagram inside the sender's system call, and waking a receiver asleep in `epoll` is billed to the sender: the server. Profiling showed it taking 46% of the server's time with 1000 allocations. A real network card takes that off the server. | `multi`'s receivers busy-poll instead of sleeping (`BUSY=0` turns that off). |
+| **Bursty pacing.** Sleeping between sends oversleeps, then catches up in bursts that overflow socket buffers. | Sleep for most of each wait, spin for the last stretch. |
+| **The harness's own drops.** | Every load-generator socket asks for 8 MiB buffers. |
+| **Stale allocations.** A later run reusing a port would get 437, correctly. | Clients delete their allocations at the end. |
 
-## Results so far
+## Results
 
-Apple M5 (10 cores), Docker Desktop's Linux VM (kernel 6.12), server on
-one core, 1200-byte payloads, December 2026. Docker's VM distorts
-absolute numbers; compare runs on the same setup rather than against
-other machines.
+**Setup:** Apple M5 (10 cores), Docker Desktop's Linux VM (kernel 6.12),
+each server pinned to one core, 1200-byte payloads, December 2026.
+
+Docker's VM distorts absolute numbers, so compare runs on the same setup
+rather than against other machines. Every server here except turn-server
+is multi-threaded and would normally use every core: these numbers compare
+**efficiency per core**, not a machine's total capacity.
+
+### turn-server
 
 | Shape | Result |
 |---|---|
-| One allocation, flat out | about 1.13–1.18M pps (11 Gbit/s) at 100% CPU |
+| One allocation, flat out | 1.04–1.18M pps (10–11 Gbit/s) at 100% CPU |
 | One allocation, 300k pps | no loss, about 62% CPU |
-| 1000 allocations, 200k pps total | no loss; Binding answered in p50 0.04 ms |
-| 1000 allocations, 1.2M pps offered (3x overload) | the server relays 700–740k pps; Binding still answered in p50 0.4 ms, p99 under 3 ms |
+| 1000 allocations, 200k pps total | no loss, 80% CPU; Binding answered in p50 0.04 ms |
+| 1000 allocations, 1.2M pps offered (3x overload) | relays 700–740k pps by its own count; Binding answered in p50 0.4 ms, p99 under 3 ms |
 
-How each change moved these:
+What each optimization did:
 
-| Change | Effect |
-|---|---|
-| Socket buffers (8 MiB listener) | the listener dropped 6–54% of datagrams at 20k–300k pps; now none |
-| Batching with `recvmmsg`/`sendmmsg` | single allocation flat out: 750k → 1.18M pps |
-| One batch per socket per turn | under 3x overload, Binding answered in about 1 s → under 1 ms; relayed 400k → 700k pps |
-
-### Compared with coturn
-
-Same rig and load, each server held to one core. coturn 4.6.1 (Debian's
-package), configured by `servers/coturn.conf`.
-
-| | turn-server | coturn |
+| Change | Before | After |
 |---|---|---|
-| One allocation, flat out, client to peer | 1.08M pps | 720k pps |
-| One allocation, flat out, peer to client | 1.04M pps | 633k pps |
-| One allocation at 300k pps: CPU | 62–65% | 65% |
-| 1000 allocations, 200k pps total: CPU | 80% | 98% |
-| Binding answered at that load, p50 / p99 | 0.04 / 1.4 ms | 0.10 / 2.1 ms |
-| Binding answered under 3x overload, p50 / p99 | 0.40 / 2.2 ms | 60 / 90 ms |
+| Socket buffers (8 MiB listener) | listener dropped 6–54% at 20k–300k pps | no drops |
+| Batching with `recvmmsg` / `sendmmsg` | one allocation flat out: 750k pps | 1.18M pps |
+| One batch per socket per turn | 3x overload: Binding answered in about 1 s, relayed 400k pps | under 1 ms, 700k pps |
 
-Read this as per-core efficiency, not capacity: coturn is multi-threaded
-and normally uses every core, while turn-server runs on one thread so
-far. Throughput under overload is left out: past about 400k pps the load
-generator's own sockets drop datagrams, so what it counts as delivered
-undercounts the server.
+### Compared with other servers
+
+Versions: coturn 4.6.1 (Debian's package), Pion `pion/turn` at 86c9ff5,
+turn-rs at 3397d0b (5.0.0-alpha.1).
+
+**Client and an outside peer** (`single out` / `single in`):
+
+| | turn-server | coturn | Pion | turn-rs |
+|---|---|---|---|---|
+| Flat out, client to peer | **1.08M pps** | 720k | 446k | not supported |
+| Flat out, peer to client | **1.04M pps** | 633k | 490k | not supported |
+| 300k pps client to peer: CPU, loss | **62%**, 0% | 65%, 0% | 83%, 3.0% | not supported |
+
+**Two clients of the same server** (`single pair`), where every packet
+takes both relay legs on one server:
+
+| | turn-server | coturn | Pion | turn-rs |
+|---|---|---|---|---|
+| Flat out | **567k pps** | 114k | 7.9k | 280–295k |
+| 300k pps: CPU, loss | 96%, **0%** | 100%, 2.2% | 99%, 1.8% | 90%, 10.5% (2.0% with larger kernel buffers) |
+
+**Many allocations** (`multi in`, 1000 allocations):
+
+| | turn-server | coturn | Pion |
+|---|---|---|---|
+| 200k pps total: CPU | **80%** | 98% | 98% |
+| Binding answered at that load, p50 / p99 | **0.04 / 1.4 ms** | 0.10 / 2.1 ms | 2.1 / 17.8 ms |
+| Binding answered under 3x overload, p50 / p99 | **0.40 / 2.2 ms** | 60 / 90 ms | 375 / 452 ms |
+
+Notes:
+
+- **turn-rs relays are virtual.** It opens no relay sockets, and only
+  connects TURN clients of the same instance to each other (its README:
+  "relays are virtual and connect TURN clients of this server to each
+  other"). It cannot reach an ordinary peer, such as an SFU, a browser using
+  a direct candidate, or a client of another TURN server, so it only takes
+  part in `pair`. There it also does less work per datagram: one hop inside
+  the server, where the others relay through two sockets.
+- **Under overload, coturn and Pion collapse in `pair`:** at flat out they
+  deliver 114k and 7.9k pps, against several hundred thousand at lower
+  rates.
+- **turn-rs keeps the kernel's default socket buffers.** With the system
+  default raised to 8 MB its kernel drops at 300k pps went to zero, but 2%
+  were still lost inside the server.
+- Throughput under overload is left out of the `multi` table: past about
+  400k pps the load generator's receivers drop datagrams themselves, and
+  only turn-server reports its own count.
