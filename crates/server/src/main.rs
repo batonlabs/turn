@@ -156,7 +156,7 @@ fn main() -> io::Result<()> {
         std::thread::Builder::new()
             .name(format!("worker-{i}"))
             .spawn(move || {
-                let slot = stats.then(|| ReportSlot {
+                let slot = stats.then_some(ReportSlot {
                     reports: report,
                     index: i,
                 });
