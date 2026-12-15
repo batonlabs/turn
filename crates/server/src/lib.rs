@@ -21,6 +21,7 @@
 
 mod batch;
 mod buffer;
+mod control;
 mod hooks;
 pub mod options;
 mod ready;
@@ -36,9 +37,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mio::net::{TcpListener, UdpSocket};
+use signal_hook::consts::SIGHUP;
+use signal_hook::iterator::Signals;
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::buffer::{human, set_buffers};
+use crate::control::Control;
 pub use crate::hooks::{
     Allocation, Counts, Credential, EndReason, Event, Hooks, KeyRequest, Refusal, RestHooks, Usage,
 };
@@ -69,6 +73,8 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
         // The hooks' business, not the server's.
         secret: _,
     } = options;
+    // The files are read again on SIGHUP, for renewed certificates.
+    let tls_files = tls.as_ref().map(|tls| (tls.cert.clone(), tls.key.clone()));
     let tls = match tls {
         Some(Tls { listen, cert, key }) => Some((listen, tls_config(&cert, &key)?)),
         None => None,
@@ -85,6 +91,96 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
         .map(|socket| set_buffers(socket, listener_buffer))
         .min()
         .unwrap_or(0);
+    announce(local, tcp, threads, granted, listener_buffer, &config);
+
+    // One nonce key for every worker, so a nonce issued by one is valid on
+    // all of them.
+    let mut nonce_secret = [0u8; 32];
+    getrandom::fill(&mut nonce_secret).map_err(io::Error::other)?;
+    // Each worker holds its share of the server-wide limits.
+    let limits = config.limits.per_worker(threads);
+    let config = Arc::new(Config { limits, ..config });
+    let hooks: Arc<dyn Hooks> = Arc::new(hooks);
+    let reports: Arc<[Mutex<Report>]> = (0..threads).map(|_| Mutex::default()).collect();
+    let control = Arc::new(Control::default());
+    // Signals are taken before the workers start, so none is missed.
+    let mut signals = Signals::new([SIGHUP])?;
+
+    let workers = listeners.into_iter().zip(tcp_listeners).zip(tls_listeners);
+    for (i, ((socket, tcp_listener), tls_listener)) in workers.enumerate() {
+        let config = Arc::clone(&config);
+        let hooks = Arc::clone(&hooks);
+        let report = Arc::clone(&reports);
+        let control = Arc::clone(&control);
+        std::thread::Builder::new()
+            .name(format!("worker-{i}"))
+            .spawn(move || {
+                let slot = stats.then_some(ReportSlot {
+                    reports: report,
+                    index: i,
+                });
+                let sockets = worker::Sockets {
+                    udp: socket,
+                    tcp: tcp_listener,
+                    tls: tls_listener,
+                };
+                let result = worker::run(
+                    sockets,
+                    &config,
+                    &nonce_secret,
+                    hooks,
+                    &control,
+                    slot.as_ref(),
+                );
+                // A worker only returns on a fatal error. Its clients would
+                // go unanswered, so stop the whole server.
+                if let Err(err) = result {
+                    eprintln!("worker {i} failed: {err}");
+                }
+                std::process::exit(1);
+            })?;
+    }
+
+    if stats {
+        std::thread::Builder::new()
+            .name("stats".to_owned())
+            .spawn(move || print_stats(&reports))?;
+    }
+    for signal in signals.forever() {
+        if signal == SIGHUP {
+            reload_tls(tls_files.as_ref(), &control);
+        }
+    }
+    unreachable!("Signals::forever never ends")
+}
+
+/// Reads the certificate chain and key again, for renewed certificates,
+/// and hands them to the workers for new connections. A bad pair is
+/// logged, and the old one kept.
+fn reload_tls(files: Option<&(String, String)>, control: &Control) {
+    let Some((cert, key)) = files else {
+        eprintln!("SIGHUP: no TLS to reload");
+        return;
+    };
+    match tls_config(cert, key) {
+        Ok(config) => {
+            control.set_tls(config);
+            eprintln!("SIGHUP: reloaded {cert} and {key}");
+        }
+        Err(err) => eprintln!("SIGHUP: keeping the old certificate: {err}"),
+    }
+}
+
+/// Logs what the server listens and relays on, and settings the host
+/// did not grant.
+fn announce(
+    local: SocketAddr,
+    tcp: bool,
+    threads: usize,
+    granted: usize,
+    listener_buffer: usize,
+    config: &Config,
+) {
     eprintln!(
         "listening on {} {local} with {threads} worker{} (buffer {}), relaying on {}{}, realm {:?}",
         if tcp { "udp and tcp" } else { "udp" },
@@ -110,53 +206,6 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
             "warning: only Linux spreads datagrams across SO_REUSEPORT sockets; \
              elsewhere use --threads 1"
         );
-    }
-
-    // One nonce key for every worker, so a nonce issued by one is valid on
-    // all of them.
-    let mut nonce_secret = [0u8; 32];
-    getrandom::fill(&mut nonce_secret).map_err(io::Error::other)?;
-    // Each worker holds its share of the server-wide limits.
-    let limits = config.limits.per_worker(threads);
-    let config = Arc::new(Config { limits, ..config });
-    let hooks: Arc<dyn Hooks> = Arc::new(hooks);
-    let reports: Arc<[Mutex<Report>]> = (0..threads).map(|_| Mutex::default()).collect();
-
-    let workers = listeners.into_iter().zip(tcp_listeners).zip(tls_listeners);
-    for (i, ((socket, tcp_listener), tls_listener)) in workers.enumerate() {
-        let config = Arc::clone(&config);
-        let hooks = Arc::clone(&hooks);
-        let report = Arc::clone(&reports);
-        std::thread::Builder::new()
-            .name(format!("worker-{i}"))
-            .spawn(move || {
-                let slot = stats.then_some(ReportSlot {
-                    reports: report,
-                    index: i,
-                });
-                let result = worker::run(
-                    socket,
-                    tcp_listener,
-                    tls_listener,
-                    &config,
-                    &nonce_secret,
-                    hooks,
-                    slot.as_ref(),
-                );
-                // A worker only returns on a fatal error. Its clients would
-                // go unanswered, so stop the whole server.
-                if let Err(err) = result {
-                    eprintln!("worker {i} failed: {err}");
-                }
-                std::process::exit(1);
-            })?;
-    }
-
-    if stats {
-        print_stats(&reports);
-    }
-    loop {
-        std::thread::park();
     }
 }
 
@@ -256,6 +305,9 @@ fn tls_config(cert: &str, key: &str) -> io::Result<Arc<rustls::ServerConfig>> {
     let chain = CertificateDer::pem_file_iter(cert)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|err| invalid(&format!("--cert {cert}"), &err))?;
+    if chain.is_empty() {
+        return Err(invalid(&format!("--cert {cert}"), &"no certificate in it"));
+    }
     let key =
         PrivateKeyDer::from_pem_file(key).map_err(|err| invalid(&format!("--key {key}"), &err))?;
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(

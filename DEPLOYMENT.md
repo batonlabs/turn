@@ -74,8 +74,18 @@ The certificate must be valid for the name clients use in their
 the full chain, leaf first. TLS 1.2 and 1.3 are offered, with the
 hybrid post-quantum key exchange browsers now use. Binding port 443
 needs root or `CAP_NET_BIND_SERVICE` (`AmbientCapabilities=CAP_NET_BIND_SERVICE`
-in the systemd unit). The certificate is read at startup: restart the
-server after renewing it.
+in the systemd unit).
+
+After renewing the certificate, send the server `SIGHUP`: it reads
+`--cert` and `--key` again and uses them for new connections, without
+dropping any allocation. If the new files are bad, it logs why and keeps
+the old certificate. With certbot, a deploy hook does it:
+
+```sh
+certbot renew --deploy-hook "systemctl reload turn-server"
+```
+
+with `ExecReload=/bin/kill -HUP $MAINPID` in the systemd unit.
 
 ## Kernel settings
 

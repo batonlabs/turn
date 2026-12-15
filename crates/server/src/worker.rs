@@ -16,6 +16,7 @@ use mio::{Events, Interest, Poll, Token};
 use turn::{FiveTuple, Transport, is_channel_data};
 
 use crate::batch::{self, MAX_DATAGRAM, RecvBatch, SendBatch};
+use crate::control::Control;
 use crate::hooks::Hooks;
 use crate::ready::ReadyQueue;
 use crate::relay::{self, Relays};
@@ -38,21 +39,35 @@ const LISTENER_EVERY: usize = 16;
 /// How often expired allocations are cleaned up.
 const TICK: Duration = Duration::from_secs(1);
 
-/// Runs an event loop on `socket`, and on the TCP and TLS listeners
-/// there are, until an unrecoverable error.
+/// One worker's listening sockets: UDP, and TCP and TLS if enabled.
+pub struct Sockets {
+    /// The UDP listener.
+    pub udp: UdpSocket,
+    /// The TCP listener.
+    pub tcp: Option<TcpListener>,
+    /// The TLS listener, with its configuration.
+    pub tls: Option<(TcpListener, Arc<rustls::ServerConfig>)>,
+}
+
+/// Runs an event loop on `sockets` until an unrecoverable error.
 ///
-/// `nonce_secret` keys the nonces and `hooks` decide credentials. With a
+/// `nonce_secret` keys the nonces and `hooks` decide credentials;
+/// `control` brings new TLS configurations. With a
 /// `report` slot, the worker publishes its counters there once a second,
 /// for the `--stats` line.
 pub fn run(
-    mut socket: UdpSocket,
-    tcp_listener: Option<TcpListener>,
-    tls_listener: Option<(TcpListener, Arc<rustls::ServerConfig>)>,
+    sockets: Sockets,
     config: &Config,
     nonce_secret: &[u8],
     hooks: Arc<dyn Hooks>,
+    control: &Control,
     report: Option<&ReportSlot>,
 ) -> io::Result<()> {
+    let Sockets {
+        udp: mut socket,
+        tcp: tcp_listener,
+        tls: tls_listener,
+    } = sockets;
     let local = socket.local_addr()?;
     let mut poll = Poll::new()?;
     poll.registry()
@@ -86,6 +101,8 @@ pub fn run(
         response: [0u8; MAX_DATAGRAM],
     };
     let mut last_expire = 0;
+    // The version of the TLS configuration in use; see `Control`.
+    let mut tls_seen = 0;
     // The longest pass since the last report.
     let mut longest_pass = Duration::ZERO;
     // Sockets that may still have datagrams after their last turn.
@@ -119,6 +136,9 @@ pub fn run(
                     ready.push(token);
                 }
                 tcp.close_idle(&mut server, now);
+                if let Some(tls) = control.tls_since(&mut tls_seen) {
+                    tcp.set_tls_config(tls);
+                }
             }
             server.expire(now);
             last_expire = now;

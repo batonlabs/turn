@@ -403,6 +403,14 @@ impl Tcp {
         true
     }
 
+    /// Uses `config` for TLS connections accepted from now on; open ones
+    /// keep theirs.
+    pub fn set_tls_config(&mut self, config: Arc<ServerConfig>) {
+        if let Some(listener) = &mut self.tls {
+            listener.tls = Some(config);
+        }
+    }
+
     /// The listeners whose accepting failed, to give another turn once a
     /// second. Readiness is edge-triggered, so connections left waiting
     /// would not be reported again.
@@ -585,13 +593,17 @@ mod tests {
                 relay_ports: crate::relay::DEFAULT_PORTS,
                 limits: crate::server::Limits::default(),
             };
-            crate::worker::run(
+            let sockets = crate::worker::Sockets {
                 udp,
-                Some(tcp),
-                Some((tls, tls_config)),
+                tcp: Some(tcp),
+                tls: Some((tls, tls_config)),
+            };
+            crate::worker::run(
+                sockets,
                 &config,
                 b"nonce secret",
                 std::sync::Arc::new(crate::hooks::RestHooks::new(SECRET)),
+                &crate::control::Control::default(),
                 None,
             )
         });
