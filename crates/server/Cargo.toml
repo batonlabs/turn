@@ -21,3 +21,6 @@ mio = { version = "1.2.6", features = ["net", "os-poll"] }
 socket2 = "0.6.7"
 stun = { package = "batonlabs-stun", path = "../stun" }
 turn = { package = "batonlabs-turn", path = "../turn" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.32.0", features = ["net", "socket", "uio"] }

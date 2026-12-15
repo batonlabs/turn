@@ -13,6 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use mio::net::UdpSocket;
 use mio::{Interest, Registry, Token};
 
+use crate::batch::SendBatch;
 use crate::buffer::{human, set_buffers};
 
 /// First port handed out: the start of the dynamic range (RFC 8656,
@@ -27,7 +28,6 @@ const PORT_COUNT: u16 = 16384;
 const PORT_ATTEMPTS: usize = 32;
 
 /// The relay sockets of every allocation.
-#[derive(Debug)]
 pub struct Relays {
     /// The address relayed transport addresses are bound on.
     ip: IpAddr,
@@ -43,6 +43,10 @@ pub struct Relays {
     /// Set once the kernel has capped a relay buffer, so that is logged
     /// once rather than for every allocation.
     warned: bool,
+    /// Datagrams queued to go out of one relay socket, sent together.
+    pending: SendBatch,
+    /// The slot whose socket `pending` is for.
+    pending_slot: Option<usize>,
 }
 
 impl Relays {
@@ -57,6 +61,8 @@ impl Relays {
             by_addr: HashMap::new(),
             buffer,
             warned: false,
+            pending: SendBatch::new(),
+            pending_slot: None,
         }
     }
 
@@ -105,6 +111,7 @@ impl Relays {
 
     /// Deregisters and closes the socket bound to `addr`, if any.
     pub fn close(&mut self, addr: SocketAddr) {
+        self.flush();
         let Some(slot) = self.by_addr.remove(&addr) else {
             return;
         };
@@ -123,20 +130,31 @@ impl Relays {
         Some((socket, *addr))
     }
 
-    /// Sends `data` to `peer` from the relay socket bound to `relayed`.
+    /// Queues `data` for `peer`, to go out of the relay socket bound to
+    /// `relayed` at the next [`Self::flush`].
     ///
-    /// Errors are logged and the datagram dropped, as UDP allows. A full
-    /// send buffer (`WouldBlock`) is dropped silently: under load that is
-    /// expected, and logging each one would make it worse.
-    pub fn send_to(&self, relayed: SocketAddr, data: &[u8], peer: SocketAddr) {
-        let Some((socket, _)) = self.by_addr.get(&relayed).and_then(|&slot| self.get(slot)) else {
+    /// Datagrams for the same socket in a row are sent with one system
+    /// call. A datagram for a different socket sends the queue first, so
+    /// each socket's datagrams keep their order.
+    pub fn queue(&mut self, relayed: SocketAddr, data: &[u8], peer: SocketAddr) {
+        let Some(&slot) = self.by_addr.get(&relayed) else {
             return;
         };
-        match socket.send_to(data, peer) {
-            Err(err) if err.kind() != io::ErrorKind::WouldBlock => {
-                eprintln!("relay {relayed} to {peer} failed: {err}");
+        if self.pending_slot != Some(slot) || self.pending.is_full() {
+            self.flush();
+            self.pending_slot = Some(slot);
+        }
+        self.pending.push(data, peer);
+    }
+
+    /// Sends every queued datagram. Errors drop the datagrams, as UDP
+    /// allows; see [`SendBatch::flush`].
+    pub fn flush(&mut self) {
+        if let Some(slot) = self.pending_slot.take() {
+            match self.slots.get(slot).and_then(Option::as_ref) {
+                Some((socket, _)) => self.pending.flush(socket),
+                None => self.pending.clear(),
             }
-            _ => {}
         }
     }
 

@@ -23,6 +23,7 @@ use turn::{
     Refreshed, channel_data_header, error_code, method,
 };
 
+use crate::batch::RecvBatch;
 use crate::relay::Relays;
 
 /// Sent in the SOFTWARE attribute of every response.
@@ -139,7 +140,7 @@ impl Server {
     /// Dropped silently if the frame is malformed, the 5-tuple has no
     /// allocation, or the channel is not bound. Receiving ChannelData
     /// does not refresh the binding.
-    pub fn channel_data(&self, datagram: &[u8], tuple: &FiveTuple, now: u64) {
+    pub fn channel_data(&mut self, datagram: &[u8], tuple: &FiveTuple, now: u64) {
         let Ok(frame) = ChannelData::parse(datagram) else {
             return;
         };
@@ -147,9 +148,15 @@ impl Server {
             return;
         };
         if let Some(peer) = allocation.channel_peer(frame.channel(), now) {
-            self.relays
-                .send_to(allocation.relayed(), frame.data(), peer);
+            let relayed = allocation.relayed();
+            self.relays.queue(relayed, frame.data(), peer);
         }
+    }
+
+    /// Sends the datagrams queued for peers by [`Self::channel_data`]
+    /// and Send indications. Call it after each batch from clients.
+    pub fn flush_to_peers(&mut self) {
+        self.relays.flush();
     }
 
     /// Reads every datagram waiting on relay socket `slot` (its event
@@ -159,12 +166,12 @@ impl Server {
     ///
     /// Datagrams from IPs without a permission are dropped. A peer with
     /// a channel gets ChannelData, anyone else a Data indication.
-    /// `buf` receives datagrams and `out` holds Data indications.
+    /// `batch` receives datagrams and `out` holds Data indications.
     pub fn relay_readable(
         &self,
         slot: usize,
         now: u64,
-        buf: &mut [u8],
+        batch: &mut RecvBatch,
         out: &mut [u8],
         mut deliver: impl FnMut(&[u8], &FiveTuple),
     ) {
@@ -174,11 +181,9 @@ impl Server {
         // Looked up once per wakeup, not once per datagram.
         let owner = self.allocations.by_relayed(relayed);
         loop {
-            // Leave room in front for a ChannelData header, so the data
-            // never has to be copied.
-            let (len, peer) = match socket.recv_from(&mut buf[CHANNEL_DATA_HEADER_LEN..]) {
-                Ok(received) => received,
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
+            let count = match batch.recv(socket) {
+                Ok(0) => return,
+                Ok(count) => count,
                 Err(_) => continue,
             };
             // Keep draining even without an owner: readiness is
@@ -186,18 +191,24 @@ impl Server {
             let Some((tuple, allocation)) = owner else {
                 continue;
             };
-            if !allocation.is_permitted(peer.ip(), now) {
-                continue; // RFC 8656, section 9: silently discard
-            }
-            let data = CHANNEL_DATA_HEADER_LEN..CHANNEL_DATA_HEADER_LEN + len;
-            if let Some(channel) = allocation.peer_channel(peer, now) {
-                // `buf` is far below 64 KiB, so the length fits in 16 bits.
-                let length = u16::try_from(len).unwrap_or(u16::MAX);
-                buf[..CHANNEL_DATA_HEADER_LEN]
-                    .copy_from_slice(&channel_data_header(channel, length));
-                deliver(&buf[..data.end], tuple);
-            } else if let Some(indication) = data_indication(out, peer, &buf[data]) {
-                deliver(indication, tuple);
+            for i in 0..count {
+                // Each datagram sits after room for a ChannelData header,
+                // so the data never has to be copied to frame it.
+                let (buf, len, peer) = batch.get_mut(i);
+                if !allocation.is_permitted(peer.ip(), now) {
+                    continue; // RFC 8656, section 9: silently discard
+                }
+                if let Some(channel) = allocation.peer_channel(peer, now) {
+                    // Datagrams are far below 64 KiB, so this fits in 16 bits.
+                    let length = u16::try_from(len).unwrap_or(u16::MAX);
+                    buf[..CHANNEL_DATA_HEADER_LEN]
+                        .copy_from_slice(&channel_data_header(channel, length));
+                    deliver(buf, tuple);
+                } else if let Some(indication) =
+                    data_indication(out, peer, &buf[CHANNEL_DATA_HEADER_LEN..])
+                {
+                    deliver(indication, tuple);
+                }
             }
         }
     }
@@ -218,7 +229,7 @@ impl Server {
     /// or malformed XOR-PEER-ADDRESS or DATA, or no permission for the
     /// peer's IP. Like ChannelData, it is not authenticated: the 5-tuple
     /// ties it to an allocation that was.
-    fn send_indication(&self, request: &Message<'_>, tuple: &FiveTuple, now: u64) {
+    fn send_indication(&mut self, request: &Message<'_>, tuple: &FiveTuple, now: u64) {
         if request
             .unknown_attributes(KNOWN_ATTRIBUTES)
             .next()
@@ -238,8 +249,8 @@ impl Server {
             return;
         };
         if allocation.is_permitted(peer.ip(), now) {
-            self.relays
-                .send_to(allocation.relayed(), data.value(), peer);
+            let relayed = allocation.relayed();
+            self.relays.queue(relayed, data.value(), peer);
         }
     }
 
@@ -1189,9 +1200,9 @@ mod tests {
         let mut events = mio::Events::with_capacity(8);
         poll.poll(&mut events, Some(std::time::Duration::from_secs(2)))
             .unwrap();
-        let (mut buf, mut out) = ([0u8; MAX], [0u8; MAX]);
+        let (mut batch, mut out) = (RecvBatch::new(), [0u8; MAX]);
         let mut delivered = Vec::new();
-        server.relay_readable(0, NOW, &mut buf, &mut out, |packet, tuple| {
+        server.relay_readable(0, NOW, &mut batch, &mut out, |packet, tuple| {
             delivered.push((packet.to_vec(), *tuple));
         });
         delivered
@@ -1216,6 +1227,8 @@ mod tests {
                 .handle(&send_indication(peer_addr, b"yes"), tuple(), NOW, &mut out)
                 .is_none()
         );
+
+        server.flush_to_peers();
 
         let mut buf = [0u8; 64];
         let (len, from) = peer.recv_from(&mut buf).unwrap();
@@ -1275,6 +1288,8 @@ mod tests {
         // An unbound channel is dropped; the bound one goes through.
         server.channel_data(&[0x40, 0x01, 0x00, 0x02, b'n', b'o'], &tuple(), NOW);
         server.channel_data(&[0x40, 0x00, 0x00, 0x03, b'a', b'b', b'c'], &tuple(), NOW);
+
+        server.flush_to_peers();
 
         let mut buf = [0u8; 64];
         let (len, from) = peer.recv_from(&mut buf).unwrap();

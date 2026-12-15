@@ -15,6 +15,7 @@
 //! thread waits for any registered socket to become readable, then
 //! drains it.
 
+mod batch;
 mod buffer;
 mod relay;
 mod server;
@@ -27,6 +28,7 @@ use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token};
 use turn::{FiveTuple, Lifetimes, Transport, is_channel_data};
 
+use crate::batch::{MAX_DATAGRAM, RecvBatch, SendBatch};
 use crate::buffer::{human, parse_size, set_buffers};
 use crate::relay::Relays;
 use crate::server::{Config, Server};
@@ -44,10 +46,6 @@ const DEFAULT_LISTENER_BUFFER: usize = 8 * 1024 * 1024;
 /// Default relay socket buffer. A relay socket carries one allocation's
 /// peer traffic, so far less is enough, and there can be thousands.
 const DEFAULT_RELAY_BUFFER: usize = 512 * 1024;
-
-/// Largest datagram we accept. STUN messages that browsers send are a
-/// few hundred bytes at most.
-const MAX_DATAGRAM: usize = 2048;
 
 /// Identifies the listening socket in readiness events. Relay sockets
 /// use tokens from 1 up.
@@ -102,7 +100,12 @@ fn main() -> io::Result<()> {
     let mut server = Server::new(&config, &nonce_secret, relays);
 
     let mut events = Events::with_capacity(EVENTS_CAPACITY);
-    let mut request = [0u8; MAX_DATAGRAM];
+    // Received datagrams, from clients and peers alike: one socket is
+    // drained at a time.
+    let mut received = RecvBatch::new();
+    // Datagrams for clients, sent together from the listener.
+    let mut to_clients = SendBatch::new();
+    // Single responses: STUN replies and Data indications.
     let mut response = [0u8; MAX_DATAGRAM];
     let mut last_expire = 0;
     loop {
@@ -121,7 +124,7 @@ fn main() -> io::Result<()> {
                     local,
                     &mut server,
                     now,
-                    &mut request,
+                    &mut received,
                     &mut response,
                 ),
                 // A relay socket: data from a peer, for one of our clients.
@@ -129,12 +132,16 @@ fn main() -> io::Result<()> {
                     server.relay_readable(
                         token - 1,
                         now,
-                        &mut request,
+                        &mut received,
                         &mut response,
                         |packet, tuple| {
-                            send(&socket, packet, tuple.client);
+                            if to_clients.is_full() {
+                                to_clients.flush(&socket);
+                            }
+                            to_clients.push(packet, tuple.client);
                         },
                     );
+                    to_clients.flush(&socket);
                 }
             }
         }
@@ -155,31 +162,38 @@ fn drain(
     local: SocketAddr,
     server: &mut Server,
     now: u64,
-    request: &mut [u8],
+    received: &mut RecvBatch,
     response: &mut [u8],
 ) {
     loop {
-        let (len, from) = match socket.recv_from(request) {
-            Ok(received) => received,
-            Err(err) if err.kind() == ErrorKind::WouldBlock => return,
+        let count = match received.recv(socket) {
+            Ok(0) => return,
+            Ok(count) => count,
             Err(err) => {
                 eprintln!("recv error: {err}");
                 continue;
             }
         };
-        let tuple = FiveTuple {
-            client: from,
-            server: local,
-            transport: Transport::Udp,
-        };
-        let datagram = &request[..len];
+        for i in 0..count {
+            let (buf, len, from) = received.get_mut(i);
+            let datagram = &buf[batch::HEADROOM..];
+            let tuple = FiveTuple {
+                client: from,
+                server: local,
+                transport: Transport::Udp,
+            };
+            debug_assert_eq!(datagram.len(), len);
 
-        // The first byte tells ChannelData (64 to 79) from STUN (0 to 3).
-        if datagram.first().copied().is_some_and(is_channel_data) {
-            server.channel_data(datagram, &tuple, now);
-        } else if let Some(reply) = server.handle(datagram, tuple, now, response) {
-            send(socket, reply, from);
+            // The first byte tells ChannelData (64 to 79) from STUN (0 to 3).
+            if datagram.first().copied().is_some_and(is_channel_data) {
+                server.channel_data(datagram, &tuple, now);
+            } else if let Some(reply) = server.handle(datagram, tuple, now, response) {
+                send(socket, reply, from);
+            }
         }
+        // Everything this batch queued for peers goes out now, grouped
+        // by relay socket.
+        server.flush_to_peers();
     }
 }
 
