@@ -46,7 +46,8 @@ server where:
 | Crate | Role |
 |---|---|
 | `crates/stun` | STUN messages and authentication (RFC 8489). No I/O. |
-| `crates/turn` | TURN allocations, permissions and channels (RFC 8656). No I/O. *(in progress)* |
+| `crates/turn` | TURN allocations, permissions and channels (RFC 8656). No I/O. |
+| `crates/bench` | Load generators for benchmarking TURN servers. |
 | `crates/server` | The `turn-server` binary: sockets, timers, configuration. |
 
 ## Roadmap
@@ -54,10 +55,10 @@ server where:
 | Stage | Scope | Status |
 |---|---|---|
 | 1. STUN | Message format, attributes, FINGERPRINT, Binding server, RFC 5769 vectors | Done |
-| 2. Authentication | MESSAGE-INTEGRITY, long-term credentials, nonces, 401/438 flow, TURN REST credentials | In progress |
-| 3. TURN over UDP | Allocate, Refresh, permissions, Send/Data, ChannelBind/ChannelData; a real browser call through the relay | Planned |
+| 2. Authentication | MESSAGE-INTEGRITY, long-term credentials, nonces, 401/438 flow, TURN REST credentials | Done |
+| 3. TURN over UDP | Allocate, Refresh, permissions, Send/Data, ChannelBind/ChannelData; a real browser call through the relay | Done |
 | 4. TCP and TLS | TURN over TCP and TLS on port 443, for networks that block UDP | Planned |
-| 5. Performance | Benchmark harness against other TURN servers; batched I/O, thread per core; later kernel offload | Planned |
+| 5. Performance | Benchmark harness against other TURN servers; batched I/O, thread per core; later kernel offload | In progress: harness, batched I/O and a fair event loop done; thread per core next |
 | 6. Production | Metrics, usage accounting, limits, configuration | Planned |
 | 7. High availability | Calls that survive a relay failure, by replicating allocation state to a standby | Exploring |
 
