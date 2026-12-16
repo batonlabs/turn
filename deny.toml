@@ -1,0 +1,43 @@
+# cargo-deny: what CI checks about dependencies, on every push and daily.
+# Run it locally with `cargo deny check`.
+
+[graph]
+# Only targets the server runs on; Windows-only crates do not matter.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+]
+
+[advisories]
+# Fail on any RustSec advisory: a vulnerability, a crate that is
+# unmaintained, or a yanked version. Exceptions go in `ignore`, each
+# with the advisory ID and why it does not affect us.
+yanked = "deny"
+unmaintained = "all"
+ignore = []
+
+[licenses]
+# Licenses compatible with shipping under MIT OR Apache-2.0.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Two versions of one crate is noted, not fatal: it is often out of our hands.
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies within this workspace carry no version on purpose.
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io: no git dependencies or other registries.
+unknown-registry = "deny"
+unknown-git = "deny"

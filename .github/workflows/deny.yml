@@ -1,0 +1,26 @@
+# Checks the dependencies with cargo-deny (see deny.toml): known
+# vulnerabilities, unmaintained or yanked crates, licenses, and sources.
+# Every push and pull request runs every check; a daily run checks the
+# advisories alone, so a new advisory against a crate we already use
+# fails a run even when nothing was pushed.
+name: Dependencies
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command-arguments: ${{ github.event_name == 'schedule' && 'advisories' || '' }}
