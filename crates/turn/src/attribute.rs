@@ -10,7 +10,7 @@ use core::fmt;
 
 use stun::AttributeType;
 
-use crate::ChannelNumber;
+use crate::{ChannelNumber, Channels};
 
 /// CHANNEL-NUMBER (`0x000C`): channel number (2 bytes) then 2 reserved bytes.
 pub const CHANNEL_NUMBER: AttributeType = AttributeType(0x000C);
@@ -85,8 +85,21 @@ pub const fn lifetime(seconds: u32) -> [u8; 4] {
 ///
 /// Returns [`TurnAttributeError::WrongLength`] if the value is not 4 bytes.
 pub fn decode_channel_number(value: &[u8]) -> Result<Option<ChannelNumber>, TurnAttributeError> {
+    decode_channel_number_in(value, Channels::Rfc8656)
+}
+
+/// [`decode_channel_number`], accepting the channel numbers of
+/// `channels`.
+///
+/// # Errors
+///
+/// As [`decode_channel_number`].
+pub fn decode_channel_number_in(
+    value: &[u8],
+    channels: Channels,
+) -> Result<Option<ChannelNumber>, TurnAttributeError> {
     let [high, low, ..] = fixed::<4>(CHANNEL_NUMBER, value)?;
-    Ok(ChannelNumber::new(u16::from_be_bytes([*high, *low])))
+    Ok(channels.number(u16::from_be_bytes([*high, *low])))
 }
 
 /// The 4-byte CHANNEL-NUMBER value for `channel`, reserved bytes zero.

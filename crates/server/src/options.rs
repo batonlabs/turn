@@ -12,7 +12,7 @@ use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use serde::Deserialize;
-use turn::Lifetimes;
+use turn::{Channels, Lifetimes};
 
 use crate::buffer::parse_size;
 use crate::relay::DEFAULT_PORTS;
@@ -24,7 +24,8 @@ usage: TURN_SECRET=... turn-server [--config FILE] [--listen ADDR] [--relay-ip I
          [--external-ip IP] [--realm REALM] [--min-port N] [--max-port N]
          [--listener-buffer SIZE] [--relay-buffer SIZE] [--threads N] [--no-tcp]
          [--tls-listen ADDR --cert PEM --key PEM] [--max-connections N]
-         [--max-allocations N] [--max-permissions N] [--metrics ADDR] [--stats]";
+         [--max-allocations N] [--max-permissions N] [--rfc5766-channels]
+         [--metrics ADDR] [--stats]";
 
 /// Default STUN/TURN port (RFC 8489, section 18.6).
 const DEFAULT_PORT: u16 = 3478;
@@ -98,6 +99,7 @@ struct File {
     relay_buffer: Option<Size>,
     stats: Option<bool>,
     metrics_listen: Option<SocketAddr>,
+    rfc5766_channel_numbers: Option<bool>,
     max_connections: Option<usize>,
     max_allocations: Option<usize>,
     max_permissions: Option<usize>,
@@ -220,6 +222,11 @@ pub fn parse(
             relay_buffer: size("relay-buffer", file.relay_buffer, DEFAULT_RELAY_BUFFER)?,
             relay_ports: ports,
             limits,
+            channels: if file.rfc5766_channel_numbers.unwrap_or(false) {
+                Channels::Rfc5766
+            } else {
+                Channels::Rfc8656
+            },
         },
         secret: env_secret
             .or(file.static_auth_secret)
@@ -253,6 +260,7 @@ fn apply_flags(args: &[String], file: &mut File) -> io::Result<Flags> {
         match flag.as_str() {
             "--stats" => flags.stats = true,
             "--no-tcp" => flags.tcp = false,
+            "--rfc5766-channels" => file.rfc5766_channel_numbers = Some(true),
             _ => {
                 let value = args
                     .next()
@@ -345,6 +353,7 @@ mod tests {
         assert_eq!(options.threads, 4);
         assert!(options.tcp && !options.stats && options.tls.is_none());
         assert_eq!(options.metrics, None);
+        assert_eq!(options.config.channels, Channels::Rfc8656);
         assert_eq!(options.secret.as_deref(), Some(&b"s"[..]));
         assert_eq!(options.config.limits, Limits::default());
     }
@@ -370,6 +379,7 @@ mod tests {
             max-allocations = 2000
             max-permissions = 64
             metrics-listen = "127.0.0.1:9641"
+            rfc5766-channel-numbers = true
         "#;
         let options = parse_with(&["--config", "turn.toml"], file, Some("s")).unwrap();
         assert_eq!(options.listen, "10.0.0.5:3479".parse().unwrap());
@@ -381,6 +391,7 @@ mod tests {
         assert_eq!(options.threads, 2);
         assert!(!options.tcp && options.stats);
         assert_eq!(options.metrics, Some("127.0.0.1:9641".parse().unwrap()));
+        assert_eq!(options.config.channels, Channels::Rfc5766);
         assert_eq!(options.listener_buffer, 4 * 1024 * 1024);
         assert_eq!(options.config.relay_buffer, 262_144);
         assert_eq!(

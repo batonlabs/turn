@@ -46,6 +46,10 @@ max-connections = 20000
 # max-allocations = 10000   # default: no limit but the relay port range
 max-permissions = 1000      # per allocation
 
+# Accept channel numbers up to 0x7FFF, as RFC 5766 did, not just
+# RFC 8656's 0x4000-0x4FFF: for clients that pick higher ones.
+# rfc5766-channel-numbers = true
+
 # Serve Prometheus metrics at http://ADDR/metrics. Off by default; keep
 # it off the public internet.
 # metrics-listen = "127.0.0.1:9641"

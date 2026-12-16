@@ -16,12 +16,12 @@ use stun::{
 };
 use turn::attribute::{
     CHANNEL_NUMBER, DATA, LIFETIME, PROTOCOL_UDP, REQUESTED_TRANSPORT, TurnAttributeError,
-    XOR_PEER_ADDRESS, XOR_RELAYED_ADDRESS, decode_channel_number, decode_lifetime,
+    XOR_PEER_ADDRESS, XOR_RELAYED_ADDRESS, decode_channel_number_in, decode_lifetime,
     decode_requested_transport, lifetime,
 };
 use turn::{
-    AllocationError, Allocations, CHANNEL_DATA_HEADER_LEN, ChannelData, FiveTuple, Lifetimes,
-    Refreshed, Transport, channel_data_header, error_code, method,
+    AllocationError, Allocations, CHANNEL_DATA_HEADER_LEN, ChannelData, Channels, FiveTuple,
+    Lifetimes, Refreshed, Transport, channel_data_header, error_code, method,
 };
 
 use crate::batch::{BATCH, RecvBatch};
@@ -111,6 +111,9 @@ pub struct Config {
     pub relay_ports: std::ops::RangeInclusive<u16>,
     /// Caps on what clients can make the server hold.
     pub limits: Limits,
+    /// Which channel numbers clients may bind: RFC 8656's, or RFC 5766's
+    /// wider range for older clients.
+    pub channels: Channels,
 }
 
 /// Caps on what clients can make the server hold. Past one, the request
@@ -171,6 +174,8 @@ pub struct Server {
     /// The TLS listener's address: TCP clients that came through it are
     /// TLS clients in the metrics.
     tls_listener: Option<SocketAddr>,
+    /// Which channel numbers are accepted.
+    channels: Channels,
 }
 
 impl Server {
@@ -199,7 +204,15 @@ impl Server {
             relays,
             stats: Stats::default(),
             tls_listener: None,
+            channels: config.channels,
         }
+    }
+
+    /// Whether a packet from a client is ChannelData, by its first byte,
+    /// rather than STUN.
+    #[must_use]
+    pub fn is_channel_data(&self, first_byte: u8) -> bool {
+        self.channels.is_channel_data(first_byte)
     }
 
     /// Tells the server the TLS listener's address, so allocations made
@@ -261,7 +274,7 @@ impl Server {
     /// does not refresh the binding.
     pub fn channel_data(&mut self, datagram: &[u8], tuple: &FiveTuple, now: u64) {
         self.stats.from_clients += 1;
-        let Ok(frame) = ChannelData::parse(datagram) else {
+        let Ok(frame) = ChannelData::parse_in(datagram, self.channels) else {
             self.stats.malformed += 1;
             return;
         };
@@ -783,7 +796,7 @@ impl Server {
         let id = request.transaction_id();
         let channel = request
             .attribute(CHANNEL_NUMBER)
-            .map(|attr| decode_channel_number(attr.value()));
+            .map(|attr| decode_channel_number_in(attr.value(), self.channels));
         let peer = request
             .attribute(XOR_PEER_ADDRESS)
             .map(|attr| decode_xor_address(attr.value(), id));
@@ -1102,6 +1115,7 @@ mod tests {
             relay_buffer: 64 * 1024,
             relay_ports: crate::relay::DEFAULT_PORTS,
             limits,
+            channels: Channels::default(),
         };
         (poll, Server::new(&config, b"nonce secret", relays, hooks))
     }
@@ -1810,6 +1824,30 @@ mod tests {
         assert_eq!(stats.to_peers, 1);
     }
 
+    #[test]
+    fn rfc5766_channels_go_up_to_0x7fff_when_asked() {
+        let (_poll, mut server, nonce) = with_allocation();
+        let peer = peer();
+        let peer_addr = peer.local_addr().unwrap();
+        let bind = authed(method::CHANNEL_BIND, &client(), &nonce, |w| {
+            w.add_attribute(CHANNEL_NUMBER, &[0x60, 0x00, 0, 0])
+                .unwrap();
+            w.add_xor_address(XOR_PEER_ADDRESS, peer_addr).unwrap();
+        });
+        // RFC 8656 by default: 0x6000 is not a channel number.
+        assert_eq!(code(&mut server, &client(), &bind), 400);
+        assert!(!server.is_channel_data(0x60));
+
+        server.channels = Channels::Rfc5766;
+        assert_eq!(code(&mut server, &client(), &bind), 0);
+        assert!(server.is_channel_data(0x60));
+        server.channel_data(&[0x60, 0x00, 0x00, 0x02, b'h', b'i'], &tuple(), NOW);
+        server.flush_to_peers();
+        let mut buf = [0u8; 64];
+        let (len, _) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"hi");
+    }
+
     /// The public address of a server behind 1:1 NAT in these tests.
     const EXTERNAL: [u8; 4] = [203, 0, 113, 10];
 
@@ -1831,6 +1869,7 @@ mod tests {
             relay_buffer: 64 * 1024,
             relay_ports: crate::relay::DEFAULT_PORTS,
             limits: Limits::default(),
+            channels: Channels::default(),
         };
         (
             poll,

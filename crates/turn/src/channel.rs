@@ -24,7 +24,8 @@ use core::fmt;
 /// Size of the ChannelData header: channel number and length.
 pub const CHANNEL_DATA_HEADER_LEN: usize = 4;
 
-/// A channel number, `0x4000` to `0x4FFF`.
+/// A channel number, `0x4000` to `0x4FFF`, or to `0x7FFF` with
+/// [`Channels::Rfc5766`].
 ///
 /// RFC 5766 allowed up to `0x7FFF`; RFC 8656 reserves `0x5000` and above
 /// so the first byte cannot collide with other protocols.
@@ -52,6 +53,47 @@ impl ChannelNumber {
     #[must_use]
     pub const fn value(self) -> u16 {
         self.0
+    }
+}
+
+/// Which channel numbers a server accepts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Channels {
+    /// `0x4000` to `0x4FFF`, as RFC 8656 says.
+    #[default]
+    Rfc8656,
+    /// `0x4000` to `0x7FFF`, as RFC 5766 allowed, for clients that still
+    /// pick channels above `0x4FFF`. The extra first bytes, 80 to 127,
+    /// are ones RFC 9443 gives to QUIC, which a TURN server's client
+    /// port does not carry.
+    Rfc5766,
+}
+
+impl Channels {
+    /// The highest channel number accepted.
+    #[must_use]
+    pub const fn max(self) -> u16 {
+        match self {
+            Self::Rfc8656 => ChannelNumber::MAX,
+            Self::Rfc5766 => 0x7FFF,
+        }
+    }
+
+    /// The channel number, or `None` if `value` is outside the range.
+    #[must_use]
+    pub const fn number(self, value: u16) -> Option<ChannelNumber> {
+        if value >= ChannelNumber::MIN && value <= self.max() {
+            Some(ChannelNumber(value))
+        } else {
+            None
+        }
+    }
+
+    /// Whether a packet's first byte marks it as ChannelData: the high
+    /// byte of an accepted channel number.
+    #[must_use]
+    pub const fn is_channel_data(self, first_byte: u8) -> bool {
+        first_byte >= 0x40 && first_byte <= self.max().to_be_bytes()[0]
     }
 }
 
@@ -85,13 +127,23 @@ impl<'a> ChannelData<'a> {
     /// the length runs past the end of `buf`. The RFC says to drop such
     /// packets silently.
     pub fn parse(buf: &'a [u8]) -> Result<Self, ChannelDataError> {
+        Self::parse_in(buf, Channels::Rfc8656)
+    }
+
+    /// [`Self::parse`], accepting the channel numbers of `channels`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::parse`].
+    pub fn parse_in(buf: &'a [u8], channels: Channels) -> Result<Self, ChannelDataError> {
         let Some((header, rest)) = buf.split_first_chunk::<CHANNEL_DATA_HEADER_LEN>() else {
             return Err(ChannelDataError::TooShort { len: buf.len() });
         };
         let number = u16::from_be_bytes([header[0], header[1]]);
         let length = u16::from_be_bytes([header[2], header[3]]);
-        let channel =
-            ChannelNumber::new(number).ok_or(ChannelDataError::InvalidChannel { number })?;
+        let channel = channels
+            .number(number)
+            .ok_or(ChannelDataError::InvalidChannel { number })?;
         let data = rest
             .get(..usize::from(length))
             .ok_or(ChannelDataError::Truncated {
@@ -166,7 +218,7 @@ impl fmt::Display for ChannelDataError {
                 "{len} bytes, ChannelData needs at least {CHANNEL_DATA_HEADER_LEN}"
             ),
             Self::InvalidChannel { number } => {
-                write!(f, "channel {number:#06x} is outside 0x4000 to 0x4FFF")
+                write!(f, "channel {number:#06x} is outside the accepted range")
             }
             Self::Truncated { length, available } => write!(
                 f,
@@ -184,6 +236,35 @@ mod tests {
 
     fn channel(value: u16) -> ChannelNumber {
         ChannelNumber::new(value).unwrap()
+    }
+
+    #[test]
+    fn rfc5766_accepts_channels_up_to_0x7fff() {
+        let (strict, wide) = (Channels::Rfc8656, Channels::Rfc5766);
+        assert_eq!(strict.number(0x5000), None);
+        assert_eq!(wide.number(0x5000).map(ChannelNumber::value), Some(0x5000));
+        assert_eq!(wide.number(0x7FFF).map(ChannelNumber::value), Some(0x7FFF));
+        assert_eq!(wide.number(0x8000), None);
+        assert_eq!(wide.number(0x3FFF), None);
+
+        assert!(strict.is_channel_data(0x4F) && !strict.is_channel_data(0x50));
+        assert!(wide.is_channel_data(0x50) && wide.is_channel_data(0x7F));
+        assert!(!wide.is_channel_data(0x80) && !wide.is_channel_data(0x3F));
+        for byte in 0..=255 {
+            assert_eq!(strict.is_channel_data(byte), is_channel_data(byte));
+        }
+
+        let frame = [0x60, 0x01, 0, 2, b'h', b'i'];
+        assert!(ChannelData::parse(&frame).is_err());
+        let parsed = ChannelData::parse_in(&frame, wide).unwrap();
+        assert_eq!(
+            (parsed.channel().value(), parsed.data()),
+            (0x6001, &b"hi"[..])
+        );
+        assert_eq!(
+            crate::attribute::decode_channel_number_in(&[0x60, 0x01, 0, 0], wide),
+            Ok(wide.number(0x6001))
+        );
     }
 
     #[test]

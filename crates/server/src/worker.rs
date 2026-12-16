@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mio::net::{TcpListener, UdpSocket};
 use mio::{Events, Interest, Poll, Token};
-use turn::{FiveTuple, Transport, is_channel_data};
+use turn::{FiveTuple, Transport};
 
 use crate::batch::{self, MAX_DATAGRAM, RecvBatch, SendBatch};
 use crate::control::Control;
@@ -243,7 +243,10 @@ impl Io {
             };
 
             // The first byte tells ChannelData (64 to 79) from STUN (0 to 3).
-            if datagram.first().copied().is_some_and(is_channel_data) {
+            if datagram
+                .first()
+                .is_some_and(|&byte| server.is_channel_data(byte))
+            {
                 server.channel_data(datagram, &tuple, now);
             } else if let Some(reply) = server.handle(datagram, tuple, now, &mut self.response) {
                 send(&self.socket, reply, from);

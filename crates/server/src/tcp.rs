@@ -29,7 +29,7 @@ use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry, Token};
 use rustls::{ServerConfig, ServerConnection};
 use turn::stream::{FrameError, frame_len, stream_padding};
-use turn::{FiveTuple, Transport, is_channel_data};
+use turn::{FiveTuple, Transport};
 
 use crate::server::Server;
 use crate::stats::Sent;
@@ -452,7 +452,7 @@ impl Tcp {
                 }
             };
             let frame = &connection.inbox[from..to];
-            if is_channel_data(frame[0]) {
+            if server.is_channel_data(frame[0]) {
                 server.channel_data(frame, &tuple, now);
             } else if let Some(reply) = server.handle(frame, tuple, now, out) {
                 connection.queue(reply);
@@ -601,6 +601,7 @@ mod tests {
                 relay_buffer: 64 * 1024,
                 relay_ports: crate::relay::DEFAULT_PORTS,
                 limits: crate::server::Limits::default(),
+                channels: turn::Channels::default(),
             };
             let sockets = crate::worker::Sockets {
                 udp,
@@ -742,6 +743,7 @@ mod tests {
             relay_buffer: 64 * 1024,
             relay_ports: crate::relay::DEFAULT_PORTS,
             limits: crate::server::Limits::default(),
+            channels: turn::Channels::default(),
         };
         let relays =
             crate::relay::Relays::new(ip, registry(), 64 * 1024, config.relay_ports.clone());

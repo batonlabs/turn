@@ -69,6 +69,7 @@ flags override: `turn-server --config turn-server.toml`. See
 | `--max-connections` | `20000` | Open TCP and TLS connections; past it, new ones are closed at once. A connection with no allocation for 30 s is closed anyway |
 | `--max-allocations` | no limit but the port range | Allocations; past it, Allocate gets 508 |
 | `--max-permissions` | `1000` | Live permissions per allocation; past it, CreatePermission and ChannelBind get 508 |
+| `--rfc5766-channels` | off | Accept channel numbers up to `0x7FFF`, as RFC 5766 did, for clients that pick channels above RFC 8656's `0x4FFF` |
 | `--metrics` | off | Serve Prometheus metrics on this address (say `127.0.0.1:9641`) at `/metrics`; `/` answers `ok` for health checks |
 | `--stats` | off | Print counters once a second: datagrams each way, and drops by reason |
 

@@ -17,6 +17,6 @@ pub use allocation::{
     PERMISSION_LIFETIME, Refreshed, Transport,
 };
 pub use channel::{
-    CHANNEL_DATA_HEADER_LEN, ChannelData, ChannelDataError, ChannelNumber, channel_data_header,
-    is_channel_data,
+    CHANNEL_DATA_HEADER_LEN, ChannelData, ChannelDataError, ChannelNumber, Channels,
+    channel_data_header, is_channel_data,
 };
