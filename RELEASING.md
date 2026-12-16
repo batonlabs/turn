@@ -24,7 +24,13 @@ publishes a GitHub Release with them, and publishes `batonlabs-stun` and
    people deciding whether to upgrade: what's new, what changed, anything
    to do when upgrading.
 4. Watch the Release workflow. It stops before building if the tag and
-   `Cargo.toml` disagree.
+   `Cargo.toml` disagree. Otherwise it builds the binaries, creates the
+   GitHub Release with them, and publishes the crates.
+
+Make the tag from the command line, not on GitHub: its web interface
+only makes tags through "Draft a new release", which creates the
+release itself, so the workflow's own would fail, and the tag would
+have no message for the notes.
 
 If a step fails after the GitHub Release exists, fix the cause and rerun
 the failed jobs. Publishing skips crates already on crates.io.
