@@ -105,7 +105,8 @@ behind and drop datagrams themselves.
 ## Results
 
 **Setup:** Apple M5 (10 cores), Docker Desktop's Linux VM (kernel 6.12),
-each server pinned to one core, 1200-byte payloads, December 2026.
+each server pinned to one core, 1200-byte payloads. Baton measured
+16 December 2026; the other servers earlier the same month, same setup.
 
 Docker's VM distorts absolute numbers, so compare runs on the same setup
 rather than against other machines. Every server here except Baton
@@ -116,18 +117,18 @@ is multi-threaded and would normally use every core: these numbers compare
 
 | Shape | Result |
 |---|---|
-| One allocation, flat out | 1.04–1.18M pps (10–11 Gbit/s) at 100% CPU |
-| One allocation, 300k pps | no loss, about 62% CPU |
-| 1000 allocations, 200k pps total | no loss, 80% CPU; Binding answered in p50 0.04 ms |
-| 1000 allocations, 1.2M pps offered (3x overload) | relays 700–740k pps by its own count; Binding answered in p50 0.4 ms, p99 under 3 ms |
+| One allocation, flat out | 1.05–1.20M pps (10–11.5 Gbit/s) at 100% CPU |
+| One allocation, 300k pps | no loss, about 63% CPU |
+| 1000 allocations, 200k pps total | no loss, 82–88% CPU; Binding answered in p50 0.04 ms |
+| 1000 allocations, 1.2M pps offered (3x overload) | relays 480–670k pps by its own count; Binding answered in p50 0.4–0.6 ms, p99 2–5 ms (once 13 ms) |
 
 Across cores (1000 allocations, 1.2M pps offered, counted by the server):
 
 | Workers | Peers to clients | Clients to peers | CPU |
 |---|---|---|---|
-| 1 | ~650k pps | ~590k pps | 100% |
-| 2 | ~980k pps | ~930k pps | 196–198% |
-| 4 | all 1.2M offered | all 1.2M offered | 351–373% |
+| 1 | 480–670k pps | 510–530k pps | 100% |
+| 2 | 1.0–1.19M pps | ~930k pps | 199–200% |
+| 4 | 1.08–1.21M pps | 1.16–1.21M pps | 366–379% |
 
 With four workers the load generator, left with six cores, is the limit.
 
@@ -148,25 +149,25 @@ turn-rs at 3397d0b (5.0.0-alpha.1).
 
 | | Baton | coturn | Pion | turn-rs |
 |---|---|---|---|---|
-| Flat out, client to peer | **1.08M pps** | 720k | 446k | not supported |
-| Flat out, peer to client | **1.04M pps** | 633k | 490k | not supported |
-| 300k pps client to peer: CPU, loss | **62%**, 0% | 65%, 0% | 83%, 3.0% | not supported |
+| Flat out, client to peer | **1.20M pps** | 720k | 446k | not supported |
+| Flat out, peer to client | **1.05M pps** | 633k | 490k | not supported |
+| 300k pps client to peer: CPU, loss | **63%**, 0% | 65%, 0% | 83%, 3.0% | not supported |
 
 **Two clients of the same server** (`single pair`), where every packet
 takes both relay legs on one server:
 
 | | Baton | coturn | Pion | turn-rs |
 |---|---|---|---|---|
-| Flat out | **567k pps** | 114k | 7.9k | 280–295k |
-| 300k pps: CPU, loss | 96%, **0%** | 100%, 2.2% | 99%, 1.8% | 90%, 10.5% (2.0% with larger kernel buffers) |
+| Flat out | **629k pps** | 114k | 7.9k | 280–295k |
+| 300k pps: CPU, loss | 96%, **0.3%** | 100%, 2.2% | 99%, 1.8% | 90%, 10.5% (2.0% with larger kernel buffers) |
 
 **Many allocations** (`multi in`, 1000 allocations):
 
 | | Baton | coturn | Pion |
 |---|---|---|---|
-| 200k pps total: CPU | **80%** | 98% | 98% |
-| Binding answered at that load, p50 / p99 | **0.04 / 1.4 ms** | 0.10 / 2.1 ms | 2.1 / 17.8 ms |
-| Binding answered under 3x overload, p50 / p99 | **0.40 / 2.2 ms** | 60 / 90 ms | 375 / 452 ms |
+| 200k pps total: CPU | **82–88%** | 98% | 98% |
+| Binding answered at that load, p50 / p99 | **0.04** / 1–6 ms | 0.10 / 2.1 ms | 2.1 / 17.8 ms |
+| Binding answered under 3x overload, p50 / p99 | **0.4–0.6 / 2–5 ms** | 60 / 90 ms | 375 / 452 ms |
 
 Notes:
 
