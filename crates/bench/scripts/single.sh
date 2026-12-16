@@ -23,10 +23,25 @@ SECRET=${SECRET:-bench-secret}
 SERVER_CORES=${SERVER_CORES:-0}
 LOAD_CORES=${LOAD_CORES:-2-9}
 SERVER_ARGS=${SERVER_ARGS:-}
+running() {
+  pgrep -f "listen $LISTEN" >/dev/null || { [ -n "$SERVER_CMD" ] && pgrep -f "$SERVER_CMD" >/dev/null; }
+}
+# Stops any server on $LISTEN and waits for it to exit: ours ends every
+# allocation first, and a server still holding the port with
+# SO_REUSEPORT would take some of the next run's clients. Killed after
+# 10 seconds.
 stop_servers() {
   pkill -f "listen $LISTEN" 2>/dev/null || true
   [ -n "$SERVER_CMD" ] && pkill -f "$SERVER_CMD" 2>/dev/null || true
-  sleep 0.3
+  i=0
+  while running; do
+    i=$((i + 1))
+    if [ $i -eq 100 ]; then
+      pkill -9 -f "listen $LISTEN" 2>/dev/null || true
+      [ -n "$SERVER_CMD" ] && pkill -9 -f "$SERVER_CMD" 2>/dev/null || true
+    fi
+    sleep 0.1
+  done
 }
 # Starts the server under test on core 0, with extra flags for ours.
 start_server() {
