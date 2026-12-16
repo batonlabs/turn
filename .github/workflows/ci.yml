@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v7
       # The workspace's rust-version: newer toolchains add lints, which
       # should be adopted on purpose, not fail CI out of the blue.
-      - uses: dtolnay/rust-toolchain@1.94
+      - uses: dtolnay/rust-toolchain@1.120
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2

@@ -43,7 +43,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.94
+      - uses: dtolnay/rust-toolchain@1.120
         with:
           targets: ${{ matrix.target }}
       - if: endsWith(matrix.target, 'musl')
@@ -92,7 +92,7 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.94
+      - uses: dtolnay/rust-toolchain@1.120
       # Versions already on crates.io are skipped, so a rerun works, and so
       # does a first release whose crates were published by hand.
       - name: Which crates still need publishing
