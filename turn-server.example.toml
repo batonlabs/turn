@@ -46,5 +46,9 @@ max-connections = 20000
 # max-allocations = 10000   # default: no limit but the relay port range
 max-permissions = 1000      # per allocation
 
+# Serve Prometheus metrics at http://ADDR/metrics. Off by default; keep
+# it off the public internet.
+# metrics-listen = "127.0.0.1:9641"
+
 # Print counters once a second.
 stats = false

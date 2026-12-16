@@ -164,6 +164,36 @@ ports (16,384 for the default range): those are what clients can make the
 server hold. If descriptors run out anyway, the server stops accepting
 connections and retries once a second, logging it once.
 
+## Metrics
+
+`--metrics 127.0.0.1:9641` (`metrics-listen` in the file) serves Prometheus
+metrics at `/metrics`, and `ok` at `/` for health checks. Bind it to a
+private address or keep the port closed in the firewall: it has no
+authentication. A scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: turn
+    static_configs:
+      - targets: ["10.0.0.5:9641"]
+```
+
+| Metric | What it tells you |
+|---|---|
+| `turn_datagrams_total{direction}`, `turn_relayed_bytes_total{direction}` | Traffic: datagrams from and to clients and peers, and application bytes relayed each way |
+| `turn_dropped_total{reason}` | Datagrams the server dropped: no allocation, channel or permission, malformed, or a full or failing send. The kernel's own drops are below |
+| `turn_responses_total{method,code}` | Responses by method and code, 200 for success |
+| `turn_auth_failures_total{cause}` | Refused credentials: `no_key` (unknown or expired username), `wrong_key`, `stale_nonce`, `bad_request`. The usual 401 challenge is not counted |
+| `turn_allocations{transport,family}` | Allocations open, by how the client came (`udp`, `tcp`, `tls`) and relayed family |
+| `turn_allocations_created_total`, `turn_allocations_ended_total{reason}` | Allocations the hooks accepted, and how they ended: `expired`, `deleted`, `connection_closed`, `shutdown` |
+| `turn_allocation_duration_seconds` | How long ended allocations lasted, 10 s to 8 h |
+| `turn_connections{transport}` | TCP and TLS connections open |
+| `turn_longest_pass_seconds` | The longest event-loop pass since the last scrape. Under a millisecond or two is healthy; tens of milliseconds means a worker is saturated |
+| `turn_build_info{version}` | The version running |
+
+Counters are at most a second behind: each worker publishes its own once
+a second, and a scrape adds them up.
+
 ## Checking for drops
 
 The kernel counts datagrams it dropped because a receive buffer was full.
