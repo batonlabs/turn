@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use stun::{
     AttributeType, Authentication, Authenticator, Class, EncodeError, ErrorCode, Message,
-    MessageType, MessageWriter, Method, Nonces, TRANSACTION_ID_LEN, decode_xor_address,
+    MessageType, MessageWriter, Method, Nonces, Rejection, TRANSACTION_ID_LEN, decode_xor_address,
 };
 use turn::attribute::{
     CHANNEL_NUMBER, DATA, LIFETIME, PROTOCOL_UDP, REQUESTED_TRANSPORT, TurnAttributeError,
@@ -21,13 +21,13 @@ use turn::attribute::{
 };
 use turn::{
     AllocationError, Allocations, CHANNEL_DATA_HEADER_LEN, ChannelData, FiveTuple, Lifetimes,
-    Refreshed, channel_data_header, error_code, method,
+    Refreshed, Transport, channel_data_header, error_code, method,
 };
 
 use crate::batch::{BATCH, RecvBatch};
 use crate::hooks::{self, EndReason, Event, Hooks, KeyRequest, Refusal, Usage};
 use crate::relay::{Relays, Traffic};
-use crate::stats::Stats;
+use crate::stats::{AllocationKind, AuthFailure, Stats};
 
 /// Sent in the SOFTWARE attribute of every response.
 const SOFTWARE: &[u8] = concat!("batonlabs-turn ", env!("CARGO_PKG_VERSION")).as_bytes();
@@ -63,6 +63,8 @@ const KNOWN_ATTRIBUTES: &[AttributeType] = &[
 /// An allocation the hooks accepted, and when its usage is next due.
 struct Metered {
     allocation: hooks::Allocation,
+    /// Its labels in the allocation metrics.
+    kind: AllocationKind,
     started_at: u64,
     next_report: u64,
 }
@@ -154,6 +156,9 @@ pub struct Server {
     metered: HashMap<SocketAddr, Metered>,
     relays: Relays,
     stats: Stats,
+    /// The TLS listener's address: TCP clients that came through it are
+    /// TLS clients in the metrics.
+    tls_listener: Option<SocketAddr>,
 }
 
 impl Server {
@@ -181,7 +186,14 @@ impl Server {
             metered: HashMap::new(),
             relays,
             stats: Stats::default(),
+            tls_listener: None,
         }
+    }
+
+    /// Tells the server the TLS listener's address, so allocations made
+    /// through it count as TLS rather than TCP.
+    pub fn set_tls_listener(&mut self, addr: SocketAddr) {
+        self.tls_listener = Some(addr);
     }
 
     /// Builds the response to one datagram from a client, or returns
@@ -215,14 +227,18 @@ impl Server {
         }
 
         self.stats.requests += 1;
-        match request.message_type().method {
+        let response = match request.message_type().method {
             Method::BINDING => binding(&request, tuple.client, out),
             method::ALLOCATE
             | method::REFRESH
             | method::CREATE_PERMISSION
             | method::CHANNEL_BIND => self.turn_request(&request, tuple, now, out),
             _ => None,
+        };
+        if let Some(response) = &response {
+            self.stats.count_response(response);
         }
+        response
     }
 
     /// Relays a ChannelData frame from the client to the peer bound to
@@ -243,6 +259,7 @@ impl Server {
         };
         if let Some(peer) = allocation.channel_peer(frame.channel(), now) {
             let relayed = allocation.relayed();
+            self.stats.bytes_to_peers += frame.data().len() as u64;
             self.relays.queue(relayed, frame.data(), peer);
         } else {
             self.stats.no_channel += 1;
@@ -313,15 +330,16 @@ impl Server {
             }
             delivered.add(len);
         }
+        self.stats.bytes_to_clients += delivered.bytes;
         self.relays.delivered(slot, delivered);
         more
     }
 
     /// Deletes the allocation of a client that is gone, such as one whose
     /// TCP connection closed, and closes its relay socket.
-    pub fn close_client(&mut self, tuple: &FiveTuple) {
+    pub fn close_client(&mut self, tuple: &FiveTuple, now: u64) {
         if let Some(allocation) = self.allocations.remove(tuple) {
-            self.end(allocation.relayed(), EndReason::ConnectionClosed);
+            self.end(allocation.relayed(), EndReason::ConnectionClosed, now);
         }
     }
 
@@ -330,7 +348,7 @@ impl Server {
     /// second.
     pub fn expire(&mut self, now: u64) {
         for (_, allocation) in self.allocations.expire(now) {
-            self.end(allocation.relayed(), EndReason::Expired);
+            self.end(allocation.relayed(), EndReason::Expired, now);
         }
         for metered in self.metered.values_mut() {
             if now >= metered.next_report {
@@ -346,17 +364,19 @@ impl Server {
 
     /// Ends every allocation, for a server that is stopping: each gets
     /// its [`Event::Ended`], with its final usage.
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&mut self, now: u64) {
         for (_, allocation) in self.allocations.remove_all() {
-            self.end(allocation.relayed(), EndReason::Shutdown);
+            self.end(allocation.relayed(), EndReason::Shutdown, now);
         }
     }
 
     /// Closes the relay socket of an allocation that was just removed
     /// and, if the hooks accepted it, reports its end.
-    fn end(&mut self, relayed: SocketAddr, reason: EndReason) {
+    fn end(&mut self, relayed: SocketAddr, reason: EndReason, now: u64) {
         let traffic = self.relays.close(relayed).unwrap_or_default();
         if let Some(metered) = self.metered.remove(&relayed) {
+            let lasted = now.saturating_sub(metered.started_at);
+            self.stats.count_ended(metered.kind, reason, lasted);
             let usage = metered.usage(traffic);
             self.hooks.event(Event::Ended {
                 allocation: metered.allocation,
@@ -399,6 +419,7 @@ impl Server {
         let peer = self.nat.inward(peer);
         if allocation.is_permitted(peer.ip(), now) {
             let relayed = allocation.relayed();
+            self.stats.bytes_to_peers += data.value().len() as u64;
             self.relays.queue(relayed, data.value(), peer);
         } else {
             self.stats.no_permission += 1;
@@ -423,16 +444,32 @@ impl Server {
         let realm = self.realm.as_str();
         let verify = |key: &[u8; 16]| request.verify_integrity(key).is_ok();
         let mut secret_id = 0;
+        // Whether a key was looked up, and found: `None` if the request
+        // had no credentials to look one up with.
+        let mut found = None;
         let (username, key) = match self.auth.authenticate(request, tuple.client, now, |user| {
+            found = Some(false);
             // A USERNAME that is not UTF-8 cannot be anyone's.
             let user = core::str::from_utf8(user).ok()?;
             let request = KeyRequest::new(user, realm, tuple.client, now, &verify);
             let credential = hooks.key(&request)?;
+            found = Some(true);
             secret_id = credential.secret_id;
             Some(credential.key)
         }) {
             Authentication::Authenticated { username, key } => (username, key),
             Authentication::Rejected(rejection) => {
+                let failure = match (rejection, found) {
+                    (Rejection::BadRequest, _) => Some(AuthFailure::BadRequest),
+                    (Rejection::StaleNonce, _) => Some(AuthFailure::StaleNonce),
+                    (Rejection::Unauthorized, Some(true)) => Some(AuthFailure::WrongKey),
+                    (Rejection::Unauthorized, Some(false)) => Some(AuthFailure::NoKey),
+                    // No credentials: the usual challenge.
+                    (Rejection::Unauthorized, None) => None,
+                };
+                if let Some(failure) = failure {
+                    self.stats.count_auth_failure(failure);
+                }
                 // No MESSAGE-INTEGRITY: the client has not proved who it is.
                 return reply(out, error(request_method), id, None, |w| {
                     self.auth.write_rejection(w, rejection, tuple.client, now)
@@ -569,17 +606,7 @@ impl Server {
             };
             return respond.fail(out, code, reason);
         }
-        self.hooks.event(Event::Allocated {
-            allocation: allocation.clone(),
-        });
-        self.metered.insert(
-            relayed,
-            Metered {
-                allocation,
-                started_at: now,
-                next_report: now + USAGE_EVERY,
-            },
-        );
+        self.accepted(allocation, &tuple, now);
         allocated(
             respond,
             out,
@@ -587,6 +614,39 @@ impl Server {
             tuple.client,
             remaining,
         )
+    }
+
+    /// Starts metering an allocation the hooks accepted, and tells them.
+    fn accepted(&mut self, allocation: hooks::Allocation, tuple: &FiveTuple, now: u64) {
+        let relayed = allocation.relayed;
+        self.hooks.event(Event::Allocated {
+            allocation: allocation.clone(),
+        });
+        let kind = self.kind(tuple, relayed);
+        self.stats.count_created(kind);
+        self.metered.insert(
+            relayed,
+            Metered {
+                allocation,
+                kind,
+                started_at: now,
+                next_report: now + USAGE_EVERY,
+            },
+        );
+    }
+
+    /// An allocation's labels in the metrics: the transport its client
+    /// came over, telling TLS from TCP by the listener, and the family of
+    /// its relayed address.
+    fn kind(&self, tuple: &FiveTuple, relayed: SocketAddr) -> AllocationKind {
+        AllocationKind {
+            transport: match tuple.transport {
+                Transport::Udp => 0,
+                Transport::Tcp if Some(tuple.server) == self.tls_listener => 2,
+                Transport::Tcp => 1,
+            },
+            family: usize::from(relayed.is_ipv6()),
+        }
     }
 
     /// Handles a Refresh request (RFC 8656, section 8.2): extends the
@@ -605,7 +665,7 @@ impl Server {
         let seconds = match self.allocations.refresh(&tuple, requested, now) {
             Ok(Refreshed::Extended(seconds)) => seconds,
             Ok(Refreshed::Deleted(allocation)) => {
-                self.end(allocation.relayed(), EndReason::Deleted);
+                self.end(allocation.relayed(), EndReason::Deleted, now);
                 0
             }
             Err(_) => {
@@ -1888,8 +1948,8 @@ mod tests {
 
         let (_poll, mut server, _, _) = allocate_with(&hooks);
         hooks.take();
-        server.close_client(&tuple());
-        server.close_client(&tuple());
+        server.close_client(&tuple(), NOW);
+        server.close_client(&tuple(), NOW);
         assert!(matches!(
             hooks.take().as_slice(),
             [Event::Ended {
@@ -1905,7 +1965,7 @@ mod tests {
         let (_poll, mut server, _, _) = allocate_with(&hooks);
         let allocation = alice_allocation(&server);
         hooks.take();
-        server.shutdown();
+        server.shutdown(NOW);
         assert_eq!(
             hooks.take(),
             [Event::Ended {
@@ -1998,5 +2058,146 @@ mod tests {
             Ok(a)
         );
         assert_eq!(indication.attribute(DATA).unwrap().value(), b"hi");
+    }
+
+    /// An Allocate signed with `who`'s key, with `nonce`.
+    fn allocate_signed(who: &Client, nonce: &[u8]) -> Vec<u8> {
+        authed(method::ALLOCATE, who, nonce, |w| {
+            w.add_attribute(
+                REQUESTED_TRANSPORT,
+                &turn::attribute::requested_transport(PROTOCOL_UDP),
+            )
+            .unwrap();
+        })
+    }
+
+    #[test]
+    fn metrics_count_responses_by_method_and_code() {
+        use crate::stats::CODES;
+        let column = |code| CODES.iter().position(|&c| c == code).unwrap();
+        let (_poll, mut server, _) = with_allocation();
+        let mut binding = [0u8; MAX];
+        let binding = MessageWriter::new(
+            &mut binding,
+            MessageType::new(Method::BINDING, Class::Request),
+            &[9; 12],
+        )
+        .unwrap()
+        .finish()
+        .to_vec();
+        send(&mut server, &binding);
+
+        let responses = server.stats().responses;
+        assert_eq!(responses[0][column(200)], 1, "binding");
+        assert_eq!(responses[1][column(401)], 1, "the challenge");
+        assert_eq!(responses[1][column(200)], 1, "the allocation");
+        assert_eq!(responses.iter().flatten().sum::<u64>(), 3);
+        // A challenge is not a failure.
+        assert_eq!(server.stats().auth_failures, [0; 4]);
+    }
+
+    #[test]
+    fn metrics_count_each_kind_of_auth_failure() {
+        let (_poll, mut server) = server();
+        let nonce = challenge(&mut server);
+        let alice = client();
+        let nobody = Client {
+            username: "nobody".to_owned(),
+            key: [7; 16],
+        };
+        let wrong_key = Client {
+            key: [7; 16],
+            ..client()
+        };
+        // MESSAGE-INTEGRITY without the NONCE it needs.
+        let mut incomplete = [0u8; MAX];
+        let mut w = MessageWriter::new(
+            &mut incomplete,
+            MessageType::new(method::ALLOCATE, Class::Request),
+            &ID,
+        )
+        .unwrap();
+        w.add_attribute(AttributeType::USERNAME, alice.username.as_bytes())
+            .unwrap();
+        w.add_message_integrity(&alice.key).unwrap();
+        let incomplete = w.finish().to_vec();
+
+        for (request, cause) in [
+            (allocate_signed(&nobody, &nonce), "no_key"),
+            (allocate_signed(&wrong_key, &nonce), "wrong_key"),
+            (allocate_signed(&alice, b"not a nonce"), "stale_nonce"),
+            (incomplete, "bad_request"),
+        ] {
+            let before = server.stats().auth_failures;
+            send(&mut server, &request);
+            let after = server.stats().auth_failures;
+            let counted: Vec<_> = crate::stats::AUTH_FAILURES
+                .iter()
+                .zip(after.iter().zip(before))
+                .filter(|(_, (after, before))| **after != *before)
+                .map(|(name, _)| *name)
+                .collect();
+            assert_eq!(counted, [cause]);
+        }
+    }
+
+    #[test]
+    fn metrics_count_allocations_their_ends_and_durations() {
+        let (_poll, mut server, _) = with_allocation();
+        let stats = server.stats();
+        assert_eq!(stats.allocations_created, [[1, 0], [0, 0], [0, 0]]);
+        assert_eq!(stats.allocations(), [[1, 0], [0, 0], [0, 0]]);
+
+        // It lapses after 600 s; the tick at 601 s ends it.
+        server.expire(NOW + 601);
+        let stats = server.stats();
+        assert_eq!(stats.allocations(), [[0; 2]; 3]);
+        assert_eq!(stats.ended_by_reason, [1, 0, 0, 0]);
+        // 601 s falls in the 15-minute bucket.
+        let bucket = crate::stats::DURATION_BUCKETS
+            .iter()
+            .position(|&bound| bound == 900)
+            .unwrap();
+        assert_eq!(stats.durations[bucket], 1);
+        assert_eq!(stats.durations.iter().sum::<u64>(), 1);
+        assert_eq!(stats.duration_seconds, 601);
+    }
+
+    #[test]
+    fn metrics_tell_tls_from_tcp() {
+        let (_poll, mut server) = server();
+        let tls_listener: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        server.set_tls_listener(tls_listener);
+        let tcp = FiveTuple {
+            transport: Transport::Tcp,
+            ..tuple()
+        };
+        let tls = FiveTuple {
+            server: tls_listener,
+            ..tuple_b()
+        };
+        let tls = FiveTuple {
+            transport: Transport::Tcp,
+            ..tls
+        };
+        allocate_as(&mut server, tcp);
+        allocate_as(&mut server, tls);
+        assert_eq!(server.stats().allocations(), [[0, 0], [1, 0], [1, 0]]);
+    }
+
+    #[test]
+    fn metrics_count_relayed_bytes_both_ways() {
+        let (mut poll, mut server, nonce) = with_allocation();
+        let peer = peer();
+        permit(&mut server, &nonce, peer.local_addr().unwrap());
+        let mut out = [0u8; MAX];
+        let indication = send_indication(peer.local_addr().unwrap(), b"hello");
+        server.handle(&indication, tuple(), NOW, &mut out);
+        server.flush_to_peers();
+        peer.send_to(b"seven!!", relayed_of(&server)).unwrap();
+        assert_eq!(from_peers(&mut poll, &mut server).len(), 1);
+
+        let stats = server.stats();
+        assert_eq!((stats.bytes_to_peers, stats.bytes_to_clients), (5, 7));
     }
 }

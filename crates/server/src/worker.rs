@@ -91,6 +91,9 @@ pub fn run(
     } else {
         None
     };
+    if let Some(addr) = tcp.as_ref().and_then(Tcp::tls_addr) {
+        server.set_tls_listener(addr);
+    }
 
     let mut events = Events::with_capacity(EVENTS_CAPACITY);
     let mut io = Io {
@@ -133,7 +136,7 @@ pub fn run(
 
         if now != last_expire {
             if control.stopping() {
-                server.shutdown();
+                server.shutdown(now);
                 return Ok(());
             }
             if let Some(tcp) = &mut io.tcp {
@@ -150,8 +153,9 @@ pub fn run(
             if let Some(slot) = report {
                 Report::publish(
                     slot.get(),
-                    server.stats(),
+                    &server.stats(),
                     server.allocation_count(),
+                    io.tcp.as_ref().map_or([0; 2], Tcp::open),
                     longest_pass,
                 );
                 longest_pass = Duration::ZERO;
@@ -279,7 +283,7 @@ impl Io {
         });
         sent.add(to_clients.flush(socket));
         if let Some(tcp) = tcp.as_mut() {
-            tcp.flush_queued(server);
+            tcp.flush_queued(server, now);
         }
         server.sent_to_clients(sent);
         more

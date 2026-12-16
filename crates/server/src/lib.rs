@@ -23,6 +23,7 @@ mod batch;
 mod buffer;
 mod control;
 mod hooks;
+mod metrics;
 pub mod options;
 mod ready;
 mod relay;
@@ -49,7 +50,7 @@ pub use crate::hooks::{
 pub use crate::options::Options;
 use crate::options::Tls;
 pub use crate::server::{Config, Limits};
-use crate::stats::{Report, ReportSlot};
+use crate::stats::{Reader, Report, ReportSlot};
 pub use stun::{LONG_TERM_KEY_LEN, RestCredentials, long_term_key};
 pub use turn::Transport;
 
@@ -68,6 +69,7 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
         listen,
         listener_buffer,
         stats,
+        metrics,
         threads,
         tcp,
         tls,
@@ -88,6 +90,7 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
     if let Some((addr, _)) = &tls {
         eprintln!("listening on tls {addr}");
     }
+    let metrics = metrics.map(bind_metrics).transpose()?;
     let granted = listeners
         .iter()
         .map(|socket| set_buffers(socket, listener_buffer))
@@ -118,7 +121,7 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
         let worker = std::thread::Builder::new()
             .name(format!("worker-{i}"))
             .spawn(move || {
-                let slot = stats.then_some(ReportSlot {
+                let slot = Some(ReportSlot {
                     reports: report,
                     index: i,
                 });
@@ -145,6 +148,11 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
         workers.push(worker);
     }
 
+    let endpoint = metrics
+        .map(|listener| {
+            metrics::Endpoint::start(listener, Arc::clone(&reports), Arc::clone(&control))
+        })
+        .transpose()?;
     if stats {
         std::thread::Builder::new()
             .name("stats".to_owned())
@@ -163,8 +171,20 @@ pub fn run(options: Options, hooks: impl Hooks) -> io::Result<()> {
         // A worker that panicked has aborted the process already.
         let _ = worker.join();
     }
+    if let Some(endpoint) = endpoint {
+        endpoint.stop();
+    }
     eprintln!("stopped");
     Ok(())
+}
+
+/// Binds the metrics endpoint's socket, before anything else starts, so
+/// an address in use stops the server at once.
+fn bind_metrics(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind(addr)
+        .map_err(|err| io::Error::new(err.kind(), format!("--metrics {addr}: {err}")))?;
+    eprintln!("metrics on http://{addr}/metrics");
+    Ok(listener)
 }
 
 /// Reads the certificate chain and key again, for renewed certificates,
@@ -289,15 +309,15 @@ fn bind_tcp_listeners(addr: SocketAddr, threads: usize) -> io::Result<Vec<TcpLis
 
 /// Prints one `--stats` line a second, summed over every worker.
 fn print_stats(reports: &[Mutex<Report>]) {
-    let mut last = Report::take_total(reports).stats;
+    let mut last = Report::take_total(reports, Reader::Stats).stats;
     let mut last_at = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let total = Report::take_total(reports);
+        let total = Report::take_total(reports, Reader::Stats);
         eprintln!(
             "stats ({:.1} s): longest pass {:.2} ms  allocations {}  {}",
             last_at.elapsed().as_secs_f64(),
-            total.longest_pass.as_secs_f64() * 1000.0,
+            total.longest_pass[0].as_secs_f64() * 1000.0,
             total.allocations,
             total.stats.since(&last)
         );

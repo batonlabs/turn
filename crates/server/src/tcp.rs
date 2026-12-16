@@ -266,6 +266,8 @@ pub struct Tcp {
     max_connections: usize,
     /// Set while at `max_connections`, so that is logged once.
     full: bool,
+    /// Connections open now: plain TCP, then TLS.
+    open: [usize; 2],
 }
 
 impl Tcp {
@@ -303,6 +305,7 @@ impl Tcp {
             dirty: Vec::new(),
             max_connections,
             full: false,
+            open: [0; 2],
         })
     }
 
@@ -393,6 +396,7 @@ impl Tcp {
                 sent: 0,
                 idle_since: now,
             };
+            self.open[usize::from(connection.tls.is_some())] += 1;
             if index == self.connections.len() {
                 self.connections.push(Some(connection));
             } else {
@@ -431,7 +435,7 @@ impl Tcp {
         };
         let read = connection.flush().and_then(|()| connection.read());
         let Ok(more) = read else {
-            self.close(index, server);
+            self.close(index, server, now);
             return false;
         };
 
@@ -443,7 +447,7 @@ impl Tcp {
                 // Not TURN, or out of step: nothing more can be read.
                 Err(_) => {
                     server.flush_to_peers();
-                    self.close(index, server);
+                    self.close(index, server, now);
                     return false;
                 }
             };
@@ -457,7 +461,7 @@ impl Tcp {
         // Data for peers goes out now; replies for the client too.
         server.flush_to_peers();
         if connection.flush().is_err() {
-            self.close(index, server);
+            self.close(index, server, now);
             return false;
         }
         more
@@ -485,12 +489,12 @@ impl Tcp {
 
     /// Sends what [`Self::queue_to_client`] queued, closing connections
     /// that turn out to be broken.
-    pub fn flush_queued(&mut self, server: &mut Server) {
+    pub fn flush_queued(&mut self, server: &mut Server, now: u64) {
         while let Some(index) = self.dirty.pop() {
             if let Some(Some(connection)) = self.connections.get_mut(index)
                 && connection.flush().is_err()
             {
-                self.close(index, server);
+                self.close(index, server, now);
             }
         }
     }
@@ -505,26 +509,31 @@ impl Tcp {
             if server.has_allocation(&connection.tuple) {
                 connection.idle_since = now;
             } else if now.saturating_sub(connection.idle_since) >= IDLE_TIMEOUT {
-                self.close(index, server);
+                self.close(index, server, now);
             }
         }
     }
 
-    /// How many connections are open.
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.connections.len() - self.free.len()
+    /// Connections open now: plain TCP, then TLS.
+    pub fn open(&self) -> [usize; 2] {
+        self.open
+    }
+
+    /// The TLS listener's address, if there is one.
+    pub fn tls_addr(&self) -> Option<SocketAddr> {
+        self.tls.as_ref().map(|listener| listener.local)
     }
 
     /// Closes connection `index` and deletes its allocation.
-    fn close(&mut self, index: usize, server: &mut Server) {
+    fn close(&mut self, index: usize, server: &mut Server, now: u64) {
         let Some(mut connection) = self.connections[index].take() else {
             return;
         };
+        self.open[usize::from(connection.tls.is_some())] -= 1;
         let _ = self.registry.deregister(&mut connection.stream);
         self.by_client.remove(&connection.tuple.client);
         self.free.push(index);
-        server.close_client(&connection.tuple);
+        server.close_client(&connection.tuple, now);
     }
 }
 
@@ -745,12 +754,12 @@ mod tests {
             .unwrap();
         let now = 1_800_000_000;
         tcp.accept(super::TCP_LISTENER, now);
-        assert_eq!(tcp.len(), 1);
+        assert_eq!(tcp.open(), [1, 0]);
 
         tcp.close_idle(&mut server, now + super::IDLE_TIMEOUT - 1);
-        assert_eq!(tcp.len(), 1);
+        assert_eq!(tcp.open(), [1, 0]);
         tcp.close_idle(&mut server, now + super::IDLE_TIMEOUT);
-        assert_eq!(tcp.len(), 0);
+        assert_eq!(tcp.open(), [0, 0]);
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -771,7 +780,7 @@ mod tests {
         poll.poll(&mut events, Some(Duration::from_secs(2)))
             .unwrap();
         tcp.accept(super::TCP_LISTENER, 0);
-        assert_eq!(tcp.len(), 1);
+        assert_eq!(tcp.open(), [1, 0]);
         second
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();

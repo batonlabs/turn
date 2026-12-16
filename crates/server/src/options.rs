@@ -24,7 +24,7 @@ usage: TURN_SECRET=... turn-server [--config FILE] [--listen ADDR] [--relay-ip I
          [--external-ip IP] [--realm REALM] [--min-port N] [--max-port N]
          [--listener-buffer SIZE] [--relay-buffer SIZE] [--threads N] [--no-tcp]
          [--tls-listen ADDR --cert PEM --key PEM] [--max-connections N]
-         [--max-allocations N] [--max-permissions N] [--stats]";
+         [--max-allocations N] [--max-permissions N] [--metrics ADDR] [--stats]";
 
 /// Default STUN/TURN port (RFC 8489, section 18.6).
 const DEFAULT_PORT: u16 = 3478;
@@ -48,6 +48,8 @@ pub struct Options {
     pub listener_buffer: usize,
     /// Print counters once a second.
     pub stats: bool,
+    /// Serve Prometheus metrics over HTTP here.
+    pub metrics: Option<SocketAddr>,
     /// Worker threads, each with its own listening sockets.
     pub threads: usize,
     /// Also listen for TURN over TCP.
@@ -95,6 +97,7 @@ struct File {
     listener_buffer: Option<Size>,
     relay_buffer: Option<Size>,
     stats: Option<bool>,
+    metrics_listen: Option<SocketAddr>,
     max_connections: Option<usize>,
     max_allocations: Option<usize>,
     max_permissions: Option<usize>,
@@ -205,6 +208,7 @@ pub fn parse(
             DEFAULT_LISTENER_BUFFER,
         )?,
         stats,
+        metrics: file.metrics_listen,
         threads,
         tcp,
         tls,
@@ -268,6 +272,7 @@ fn apply_flags(args: &[String], file: &mut File) -> io::Result<Flags> {
                     "--max-connections" => file.max_connections = Some(parse_value(flag, value)?),
                     "--max-allocations" => file.max_allocations = Some(parse_value(flag, value)?),
                     "--max-permissions" => file.max_permissions = Some(parse_value(flag, value)?),
+                    "--metrics" => file.metrics_listen = Some(parse_value(flag, value)?),
                     "--cert" => flags.cert = Some(value.clone()),
                     "--key" => flags.key = Some(value.clone()),
                     _ => return Err(invalid(format!("unknown flag {flag}\n{USAGE}"))),
@@ -339,6 +344,7 @@ mod tests {
         assert_eq!(options.listener_buffer, 8 * 1024 * 1024);
         assert_eq!(options.threads, 4);
         assert!(options.tcp && !options.stats && options.tls.is_none());
+        assert_eq!(options.metrics, None);
         assert_eq!(options.secret.as_deref(), Some(&b"s"[..]));
         assert_eq!(options.config.limits, Limits::default());
     }
@@ -363,6 +369,7 @@ mod tests {
             max-connections = 500
             max-allocations = 2000
             max-permissions = 64
+            metrics-listen = "127.0.0.1:9641"
         "#;
         let options = parse_with(&["--config", "turn.toml"], file, Some("s")).unwrap();
         assert_eq!(options.listen, "10.0.0.5:3479".parse().unwrap());
@@ -373,6 +380,7 @@ mod tests {
         assert_eq!(options.config.relay_ports, 50000..=50999);
         assert_eq!(options.threads, 2);
         assert!(!options.tcp && options.stats);
+        assert_eq!(options.metrics, Some("127.0.0.1:9641".parse().unwrap()));
         assert_eq!(options.listener_buffer, 4 * 1024 * 1024);
         assert_eq!(options.config.relay_buffer, 262_144);
         assert_eq!(
@@ -397,12 +405,22 @@ mod tests {
     fn flags_override_the_file() {
         let file = "realm = \"from-file\"\nthreads = 2\nrelay-ip = \"10.0.0.5\"\n";
         let options = parse_with(
-            &["--config", "f", "--realm", "from-flag", "--threads", "8"],
+            &[
+                "--config",
+                "f",
+                "--realm",
+                "from-flag",
+                "--threads",
+                "8",
+                "--metrics",
+                "[::1]:9641",
+            ],
             file,
             Some("s"),
         )
         .unwrap();
         assert_eq!(options.config.realm, "from-flag");
+        assert_eq!(options.metrics, Some("[::1]:9641".parse().unwrap()));
         assert_eq!(options.threads, 8);
         assert_eq!(options.config.relay_ip, IpAddr::from([10, 0, 0, 5]));
     }
