@@ -182,8 +182,10 @@ pub struct KeyRequest<'a> {
 }
 
 impl<'a> KeyRequest<'a> {
-    /// A request whose MESSAGE-INTEGRITY `verify` checks.
-    pub(crate) fn new(
+    /// A request whose MESSAGE-INTEGRITY `verify` checks. The server
+    /// makes these; it is public so hooks can be tested on their own.
+    #[must_use]
+    pub fn new(
         username: &'a str,
         realm: &'a str,
         client: SocketAddr,
