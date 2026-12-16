@@ -1,7 +1,7 @@
 [package]
 name = "batonlabs-turn-server"
-version = "0.0.0"
-description = "TURN server (STUN Binding only, for now)"
+version.workspace = true
+description = "A TURN server built for performance: UDP, TCP and TLS"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -26,9 +26,9 @@ rustls-pki-types = { version = "1.16.0", features = ["std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 signal-hook = "0.4.6"
 socket2 = { version = "0.6.7", features = ["all"] }
-stun = { package = "batonlabs-stun", path = "../stun" }
+stun.workspace = true
 toml = "1.2.3"
-turn = { package = "batonlabs-turn", path = "../turn" }
+turn.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.32.0", features = ["net", "socket", "uio"] }

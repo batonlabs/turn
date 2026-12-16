@@ -1,6 +1,6 @@
 [package]
 name = "batonlabs-stun"
-version = "0.0.0"
+version.workspace = true
 description = "Zero-copy STUN message parsing and encoding (RFC 8489)"
 edition.workspace = true
 license.workspace = true

@@ -3,10 +3,18 @@ resolver = "3"
 members = ["crates/bench", "crates/server", "crates/stun", "crates/turn"]
 
 [workspace.package]
+# One version for every crate, released together; see RELEASING.md.
+version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/batonlabs/turn"
 rust-version = "1.94"
+
+# The workspace's own crates. crates.io needs a version beside the path;
+# keep it equal to the workspace version.
+[workspace.dependencies]
+stun = { package = "batonlabs-stun", path = "crates/stun", version = "=0.0.0" }
+turn = { package = "batonlabs-turn", path = "crates/turn", version = "=0.0.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
