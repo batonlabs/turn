@@ -6,6 +6,24 @@ A TURN server written from scratch in Rust, built for performance.
 
 Work in progress. Nothing here is ready to use yet. See [VISION.md](VISION.md) for what we are building, why, and the roadmap.
 
+## Performance
+
+Each server on one core, 1200-byte packets (Apple M5, Docker's Linux VM,
+December 2026):
+
+| | Baton | coturn | Pion | turn-rs |
+|---|---|---|---|---|
+| Client to peer, flat out | **1.20M pps** | 720k | 446k | n/a |
+| Peer to client, flat out | **1.05M pps** | 633k | 490k | n/a |
+| Two clients of the server, flat out | **629k pps** | 114k | 7.9k | 280–295k |
+| 1000 allocations, 200k pps: CPU | **82–88%** | 98% | 98% | not measured |
+| Binding p99 under 3x overload | **2–5 ms** | 90 ms | 452 ms | not measured |
+
+turn-rs only relays between its own clients. With more cores Baton
+scales roughly linearly: four workers relay 1.2M pps across 1000
+allocations, the most the load generator can send. Method, more results
+and caveats: [`crates/bench`](crates/bench).
+
 ## Layout
 
 | Crate | What it does |
