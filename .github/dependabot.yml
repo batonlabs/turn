@@ -1,0 +1,27 @@
+# Dependabot opens pull requests to update dependencies; CI checks each.
+# Version updates come weekly, minor and patch ones grouped into one pull
+# request. Security updates come as soon as an advisory is published
+# (turned on in the repository's settings, not here).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      cargo:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: deps
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: CI
