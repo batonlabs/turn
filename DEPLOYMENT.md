@@ -185,7 +185,7 @@ scrape_configs:
 | `turn_responses_total{method,code}` | Responses by method and code, 200 for success |
 | `turn_auth_failures_total{cause}` | Refused credentials: `no_key` (unknown or expired username), `wrong_key`, `stale_nonce`, `bad_request`. The usual 401 challenge is not counted |
 | `turn_allocations{transport,family}` | Allocations open, by how the client came (`udp`, `tcp`, `tls`) and relayed family |
-| `turn_allocations_created_total`, `turn_allocations_ended_total{reason}` | Allocations the hooks accepted, and how they ended: `expired`, `deleted`, `connection_closed`, `shutdown` |
+| `turn_allocations_created_total`, `turn_allocations_ended_total{reason}` | Allocations the hooks accepted, and how they ended: `expired`, `credential_expired`, `deleted`, `connection_closed`, `shutdown` |
 | `turn_allocation_duration_seconds` | How long ended allocations lasted, 10 s to 8 h |
 | `turn_connections{transport}` | TCP and TLS connections open |
 | `turn_longest_pass_seconds` | The longest event-loop pass since the last scrape. Under a millisecond or two is healthy; tens of milliseconds means a worker is saturated |

@@ -129,6 +129,9 @@ pub enum Event {
 pub enum EndReason {
     /// Its lifetime ran out without a Refresh.
     Expired,
+    /// The credentials it was made or last refreshed with expired (see
+    /// [`Credential::expires_at`]).
+    CredentialExpired,
     /// The client deleted it with a Refresh of lifetime 0.
     Deleted,
     /// Its client's TCP or TLS connection closed.
@@ -217,6 +220,12 @@ pub struct Credential {
     pub key: [u8; LONG_TERM_KEY_LEN],
     /// Which secret the key came from, numbered by the hooks.
     pub secret_id: u64,
+    /// When the credentials stop being valid, in Unix seconds, or `None`
+    /// if they don't expire. An allocation made or refreshed with them
+    /// ends then, whatever lifetime it asked for, with
+    /// [`EndReason::CredentialExpired`]. Credentials already expired are
+    /// refused.
+    pub expires_at: Option<u64>,
 }
 
 /// TURN REST credentials with one shared secret: a username is
@@ -245,6 +254,10 @@ impl Hooks for RestHooks {
             request.realm.as_bytes(),
             request.now,
         )?;
-        Some(Credential { key, secret_id: 0 })
+        Some(Credential {
+            key,
+            secret_id: 0,
+            expires_at: RestCredentials::expiry(request.username.as_bytes()),
+        })
     }
 }

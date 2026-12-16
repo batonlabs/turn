@@ -431,6 +431,16 @@ impl Allocations {
         Ok(())
     }
 
+    /// Brings the expiry of `tuple`'s allocation forward to `until`, if
+    /// it is later, and returns the seconds it has left at `now`: for an
+    /// allocation that must end when its credentials do, whatever
+    /// lifetime it was granted. `None` if `tuple` has no allocation.
+    pub fn cap(&mut self, tuple: &FiveTuple, until: u64, now: u64) -> Option<u32> {
+        let allocation = self.by_tuple.get_mut(tuple)?;
+        allocation.expires_at = allocation.expires_at.min(until);
+        Some(allocation.remaining(now))
+    }
+
     /// Removes the allocation for `tuple` and returns it.
     pub fn remove(&mut self, tuple: &FiveTuple) -> Option<Allocation> {
         let allocation = self.by_tuple.remove(tuple)?;
@@ -606,6 +616,20 @@ mod tests {
             table.refresh(&tuple(5000), None, NOW + 500),
             Ok(Refreshed::Extended(600))
         );
+    }
+
+    #[test]
+    fn cap_only_brings_the_expiry_forward() {
+        let mut table = Allocations::default();
+        table
+            .create(tuple(5000), relayed(50000), "alice", &TID, None, NOW)
+            .unwrap();
+        // Granted 600 s; credentials ending in 100 s cut it to 100.
+        assert_eq!(table.cap(&tuple(5000), NOW + 100, NOW), Some(100));
+        assert_eq!(table.get(&tuple(5000)).unwrap().expires_at(), NOW + 100);
+        // A later limit leaves it alone.
+        assert_eq!(table.cap(&tuple(5000), NOW + 5000, NOW + 40), Some(60));
+        assert_eq!(table.cap(&tuple(5001), NOW, NOW), None);
     }
 
     #[test]

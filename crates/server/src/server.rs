@@ -65,6 +65,8 @@ struct Metered {
     allocation: hooks::Allocation,
     /// Its labels in the allocation metrics.
     kind: AllocationKind,
+    /// When the credentials it was made or last refreshed with expire.
+    credentials_expire: Option<u64>,
     started_at: u64,
     next_report: u64,
 }
@@ -78,6 +80,16 @@ impl Metered {
             to_client: traffic.to_client,
         }
     }
+}
+
+/// Who a request's credentials belong to, once checked.
+#[derive(Clone, Copy)]
+struct Credentials<'a> {
+    username: &'a [u8],
+    /// Which secret the key came from, numbered by the hooks.
+    secret_id: u64,
+    /// When the credentials expire, if they do.
+    expires_at: Option<u64>,
 }
 
 /// Settings that do not change while the server runs.
@@ -348,7 +360,20 @@ impl Server {
     /// second.
     pub fn expire(&mut self, now: u64) {
         for (_, allocation) in self.allocations.expire(now) {
-            self.end(allocation.relayed(), EndReason::Expired, now);
+            let relayed = allocation.relayed();
+            // Ended by its credentials if they set its expiry, rather
+            // than its lifetime running out first.
+            let credentials_expired = self
+                .metered
+                .get(&relayed)
+                .and_then(|metered| metered.credentials_expire)
+                .is_some_and(|at| at <= allocation.expires_at());
+            let reason = if credentials_expired {
+                EndReason::CredentialExpired
+            } else {
+                EndReason::Expired
+            };
+            self.end(relayed, reason, now);
         }
         for metered in self.metered.values_mut() {
             if now >= metered.next_report {
@@ -443,7 +468,7 @@ impl Server {
         let hooks = &*self.hooks;
         let realm = self.realm.as_str();
         let verify = |key: &[u8; 16]| request.verify_integrity(key).is_ok();
-        let mut secret_id = 0;
+        let (mut secret_id, mut expires_at) = (0, None);
         // Whether a key was looked up, and found: `None` if the request
         // had no credentials to look one up with.
         let mut found = None;
@@ -453,8 +478,12 @@ impl Server {
             let user = core::str::from_utf8(user).ok()?;
             let request = KeyRequest::new(user, realm, tuple.client, now, &verify);
             let credential = hooks.key(&request)?;
+            // Expired credentials are no credentials, whatever the hooks say.
+            if credential.expires_at.is_some_and(|at| at <= now) {
+                return None;
+            }
             found = Some(true);
-            secret_id = credential.secret_id;
+            (secret_id, expires_at) = (credential.secret_id, credential.expires_at);
             Some(credential.key)
         }) {
             Authentication::Authenticated { username, key } => (username, key),
@@ -491,7 +520,11 @@ impl Server {
         }
 
         if request_method == method::ALLOCATE {
-            let user = (username, secret_id);
+            let user = Credentials {
+                username,
+                secret_id,
+                expires_at,
+            };
             return self.allocate(request, tuple, user, now, &respond, out);
         }
         let Some(allocation) = self.allocations.get(&tuple) else {
@@ -501,19 +534,20 @@ impl Server {
             return respond.fail(out, error_code::WRONG_CREDENTIALS, "Wrong Credentials");
         }
         match request_method {
-            method::REFRESH => self.refresh(request, tuple, now, &respond, out),
+            method::REFRESH => self.refresh(request, tuple, expires_at, now, &respond, out),
             method::CREATE_PERMISSION => self.create_permission(request, tuple, now, &respond, out),
             _ => self.channel_bind(request, tuple, now, &respond, out),
         }
     }
 
-    /// Handles an Allocate request (RFC 8656, section 7.2) from
-    /// `username`, whose credentials came from secret `secret_id`.
+    /// Handles an Allocate request (RFC 8656, section 7.2) from `user`.
+    /// The allocation ends when `user`'s credentials expire, if not
+    /// before.
     fn allocate<'out>(
         &mut self,
         request: &Message<'_>,
         tuple: FiveTuple,
-        (username, secret_id): (&[u8], u64),
+        user: Credentials<'_>,
         now: u64,
         respond: &Responder<'_>,
         out: &'out mut [u8],
@@ -544,9 +578,10 @@ impl Server {
             }
             Err(_) => return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request"),
         }
-        let (Ok(requested), Ok(username)) =
-            (requested_lifetime(request), core::str::from_utf8(username))
-        else {
+        let (Ok(requested), Ok(username)) = (
+            requested_lifetime(request),
+            core::str::from_utf8(user.username),
+        ) else {
             return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
         };
 
@@ -571,7 +606,7 @@ impl Server {
                 );
             }
         };
-        let remaining = match self
+        let mut remaining = match self
             .allocations
             .create(tuple, relayed, username, id, requested, now)
         {
@@ -583,10 +618,16 @@ impl Server {
                 return respond.fail(out, ErrorCode::SERVER_ERROR, "Server Error");
             }
         };
+        if let Some(until) = user.expires_at {
+            remaining = self
+                .allocations
+                .cap(&tuple, until, now)
+                .unwrap_or(remaining);
+        }
 
         let allocation = hooks::Allocation {
             username: username.into(),
-            secret_id,
+            secret_id: user.secret_id,
             client: tuple.client,
             transport: tuple.transport,
             relayed,
@@ -606,7 +647,7 @@ impl Server {
             };
             return respond.fail(out, code, reason);
         }
-        self.accepted(allocation, &tuple, now);
+        self.accepted(allocation, &tuple, user.expires_at, now);
         allocated(
             respond,
             out,
@@ -617,7 +658,13 @@ impl Server {
     }
 
     /// Starts metering an allocation the hooks accepted, and tells them.
-    fn accepted(&mut self, allocation: hooks::Allocation, tuple: &FiveTuple, now: u64) {
+    fn accepted(
+        &mut self,
+        allocation: hooks::Allocation,
+        tuple: &FiveTuple,
+        credentials_expire: Option<u64>,
+        now: u64,
+    ) {
         let relayed = allocation.relayed;
         self.hooks.event(Event::Allocated {
             allocation: allocation.clone(),
@@ -629,6 +676,7 @@ impl Server {
             Metered {
                 allocation,
                 kind,
+                credentials_expire,
                 started_at: now,
                 next_report: now + USAGE_EVERY,
             },
@@ -655,6 +703,7 @@ impl Server {
         &mut self,
         request: &Message<'_>,
         tuple: FiveTuple,
+        credentials_expire: Option<u64>,
         now: u64,
         respond: &Responder<'_>,
         out: &'out mut [u8],
@@ -663,7 +712,9 @@ impl Server {
             return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
         };
         let seconds = match self.allocations.refresh(&tuple, requested, now) {
-            Ok(Refreshed::Extended(seconds)) => seconds,
+            Ok(Refreshed::Extended(seconds)) => self
+                .refreshed(&tuple, credentials_expire, now)
+                .unwrap_or(seconds),
             Ok(Refreshed::Deleted(allocation)) => {
                 self.end(allocation.relayed(), EndReason::Deleted, now);
                 0
@@ -673,6 +724,22 @@ impl Server {
             }
         };
         respond.ok(out, |w| w.add_attribute(LIFETIME, &lifetime(seconds)))
+    }
+
+    /// After a Refresh with credentials expiring at `credentials_expire`:
+    /// ends the allocation no later than that, and remembers it. Returns
+    /// the seconds the allocation has left, if capped.
+    fn refreshed(
+        &mut self,
+        tuple: &FiveTuple,
+        credentials_expire: Option<u64>,
+        now: u64,
+    ) -> Option<u32> {
+        let relayed = self.allocations.get(tuple)?.relayed();
+        if let Some(metered) = self.metered.get_mut(&relayed) {
+            metered.credentials_expire = credentials_expire;
+        }
+        self.allocations.cap(tuple, credentials_expire?, now)
     }
 
     /// Handles a CreatePermission request (RFC 8656, section 10.2): one
@@ -1158,9 +1225,11 @@ mod tests {
             (0u64..).zip(&self.0).find_map(|(secret_id, secret)| {
                 let password = RestCredentials::new(secret).password(username);
                 let key = long_term_key(username, request.realm.as_bytes(), &password);
-                request
-                    .verify(&key)
-                    .then_some(crate::hooks::Credential { key, secret_id })
+                request.verify(&key).then_some(crate::hooks::Credential {
+                    key,
+                    secret_id,
+                    expires_at: None,
+                })
             })
         }
     }
@@ -1815,12 +1884,18 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         refuse: Option<Refusal>,
+        /// When credentials expire, instead of the username's expiry.
+        credentials_expire: Option<u64>,
         events: std::sync::Mutex<Vec<Event>>,
     }
 
     impl Hooks for Recorder {
         fn key(&self, request: &KeyRequest<'_>) -> Option<crate::hooks::Credential> {
-            RestHooks::new(SECRET).key(request)
+            let credential = RestHooks::new(SECRET).key(request)?;
+            Some(crate::hooks::Credential {
+                expires_at: self.credentials_expire.or(credential.expires_at),
+                ..credential
+            })
         }
 
         fn allocate(&self, _: &hooks::Allocation) -> Result<(), Refusal> {
@@ -2152,7 +2227,7 @@ mod tests {
         server.expire(NOW + 601);
         let stats = server.stats();
         assert_eq!(stats.allocations(), [[0; 2]; 3]);
-        assert_eq!(stats.ended_by_reason, [1, 0, 0, 0]);
+        assert_eq!(stats.ended_by_reason, [1, 0, 0, 0, 0]);
         // 601 s falls in the 15-minute bucket.
         let bucket = crate::stats::DURATION_BUCKETS
             .iter()
@@ -2199,5 +2274,101 @@ mod tests {
 
         let stats = server.stats();
         assert_eq!((stats.bytes_to_peers, stats.bytes_to_clients), (5, 7));
+    }
+
+    /// The LIFETIME in a success response.
+    fn granted(response: &[u8]) -> u32 {
+        let response = Message::parse(response).unwrap();
+        decode_lifetime(response.attribute(LIFETIME).unwrap().value()).unwrap()
+    }
+
+    #[test]
+    fn allocations_end_when_their_credentials_do() {
+        let hooks = Arc::new(Recorder {
+            credentials_expire: Some(NOW + 100),
+            ..Recorder::default()
+        });
+        let (_poll, mut server) = server_with(Arc::clone(&hooks) as Arc<dyn Hooks>);
+        let nonce = challenge(&mut server);
+        let response = send(
+            &mut server,
+            &allocate(&ID, Some(&nonce), Some(PROTOCOL_UDP)),
+        );
+        // Asked for nothing, so 600 s, but the credentials end in 100.
+        assert_eq!(granted(&response), 100);
+        let refresh = authed(method::REFRESH, &client(), &nonce, |w| {
+            w.add_attribute(LIFETIME, &lifetime(3000)).unwrap();
+        });
+        assert_eq!(granted(&send(&mut server, &refresh)), 100);
+
+        let ended = |hooks: &Recorder| -> Vec<Event> {
+            hooks
+                .take()
+                .into_iter()
+                .filter(|event| matches!(event, Event::Ended { .. }))
+                .collect()
+        };
+        hooks.take();
+        server.expire(NOW + 99);
+        assert!(ended(&hooks).is_empty());
+        server.expire(NOW + 100);
+        assert!(matches!(
+            ended(&hooks).as_slice(),
+            [Event::Ended {
+                reason: EndReason::CredentialExpired,
+                ..
+            }]
+        ));
+        assert_eq!(server.stats().ended_by_reason, [0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn rest_credentials_expire_with_their_username() {
+        // alice's username expires at NOW + 3600; at NOW + 3500 she can
+        // have 100 s, not the 600 she would get otherwise.
+        let (_poll, mut server) = server();
+        let at = NOW + 3500;
+        let challenge = server
+            .handle(
+                &allocate(&[1; 12], None, Some(PROTOCOL_UDP)),
+                tuple(),
+                at,
+                &mut [0; MAX],
+            )
+            .unwrap()
+            .to_vec();
+        let challenge = Message::parse(&challenge).unwrap();
+        let nonce = challenge
+            .attribute(AttributeType::NONCE)
+            .unwrap()
+            .value()
+            .to_vec();
+        let mut out = [0u8; MAX];
+        let response = server
+            .handle(
+                &allocate(&ID, Some(&nonce), Some(PROTOCOL_UDP)),
+                tuple(),
+                at,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(granted(response), 100);
+    }
+
+    #[test]
+    fn expired_credentials_are_refused_whatever_the_hooks_say() {
+        let hooks = Arc::new(Recorder {
+            credentials_expire: Some(NOW),
+            ..Recorder::default()
+        });
+        let (_poll, mut server) = server_with(Arc::clone(&hooks) as Arc<dyn Hooks>);
+        let nonce = challenge(&mut server);
+        let response = send(
+            &mut server,
+            &allocate(&ID, Some(&nonce), Some(PROTOCOL_UDP)),
+        );
+        assert_eq!(error_code_of(&Message::parse(&response).unwrap()), 401);
+        assert_eq!(server.stats().auth_failures, [1, 0, 0, 0]);
+        assert_eq!(server.allocation_count(), 0);
     }
 }

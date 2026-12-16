@@ -71,7 +71,13 @@ pub const TRANSPORTS: [&str; 3] = ["udp", "tcp", "tls"];
 pub const FAMILIES: [&str; 2] = ["ipv4", "ipv6"];
 
 /// Why allocations ended, in the order of [`Stats::ended_by_reason`].
-pub const END_REASONS: [&str; 4] = ["expired", "deleted", "connection_closed", "shutdown"];
+pub const END_REASONS: [&str; 5] = [
+    "expired",
+    "deleted",
+    "connection_closed",
+    "shutdown",
+    "credential_expired",
+];
 
 /// Upper bounds of the allocation duration histogram, in seconds: 10 s
 /// to 8 h. [`Stats::durations`] has one more bucket, for longer ones.
@@ -233,6 +239,7 @@ impl Stats {
             EndReason::Deleted => 1,
             EndReason::ConnectionClosed => 2,
             EndReason::Shutdown => 3,
+            EndReason::CredentialExpired => 4,
         };
         self.ended_by_reason[reason] += 1;
         let bucket = DURATION_BUCKETS

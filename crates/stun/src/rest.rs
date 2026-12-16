@@ -87,6 +87,14 @@ impl RestCredentials {
         }
         Some(long_term_key(username, realm, &self.password(username)))
     }
+
+    /// When `username` expires, in Unix seconds: the decimal digits
+    /// before its first `:`, or the whole username if it has none.
+    /// `None` if they are missing or not a number.
+    #[must_use]
+    pub fn expiry(username: &[u8]) -> Option<u64> {
+        parse_expiry(username)
+    }
 }
 
 /// Reads the expiry at the start of a username: the decimal digits
@@ -161,6 +169,14 @@ mod tests {
             base64_encode(input.as_bytes(), &mut out);
             assert_eq!(out, expected.as_bytes(), "base64({input:?})");
         }
+    }
+
+    #[test]
+    fn reads_the_expiry_from_the_username() {
+        assert_eq!(RestCredentials::expiry(USERNAME), Some(1_800_003_600));
+        assert_eq!(RestCredentials::expiry(b"1800003600"), Some(1_800_003_600));
+        assert_eq!(RestCredentials::expiry(b"alice:1800003600"), None);
+        assert_eq!(RestCredentials::expiry(b""), None);
     }
 
     #[test]
