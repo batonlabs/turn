@@ -1,0 +1,115 @@
+# Releases a version when its tag is pushed; see RELEASING.md.
+#
+# Builds turn-server for Linux on x86_64 and aarch64, twice each: against
+# glibc (the fast one, for glibc 2.35 and later) and as a static musl
+# binary (runs anywhere, about 20% slower flat out). Then publishes a
+# GitHub Release with the archives, their SHA-256 sums and build
+# provenance, using the annotated tag's message as the notes, and
+# publishes the stun and turn crates to crates.io.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag matches the workspace version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.94
+        with:
+          targets: ${{ matrix.target }}
+      - if: endsWith(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p batonlabs-turn-server --bin turn-server
+      - name: Package
+        run: |
+          name="turn-server-$GITHUB_REF_NAME-${{ matrix.target }}"
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/turn-server" README.md DEPLOYMENT.md \
+            LICENSE-MIT LICENSE-APACHE turn-server.example.toml "$name/"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: turn-server-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum *.tar.gz > SHA256SUMS
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.tar.gz
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-from-tag --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  publish:
+    needs: release
+    runs-on: ubuntu-latest
+    # crates.io trusts this workflow, in this environment, to publish.
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.94
+      # Versions already on crates.io are skipped, so a rerun works, and so
+      # does a first release whose crates were published by hand.
+      - name: Which crates still need publishing
+        id: todo
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          crates=""
+          for crate in batonlabs-stun batonlabs-turn; do
+            status=$(curl -s -o /dev/null -w '%{http_code}' -A "batonlabs-turn release (github.com/batonlabs/turn)" \
+              "https://crates.io/api/v1/crates/$crate/$version")
+            [ "$status" = 200 ] || crates="$crates -p $crate"
+          done
+          echo "crates=$crates" >> "$GITHUB_OUTPUT"
+      - if: steps.todo.outputs.crates != ''
+        uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - if: steps.todo.outputs.crates != ''
+        run: cargo publish --locked ${{ steps.todo.outputs.crates }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

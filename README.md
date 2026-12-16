@@ -35,6 +35,12 @@ and caveats: [`crates/bench`](crates/bench).
 
 ## Running
 
+Linux binaries for x86_64 and aarch64 are on the
+[releases page](https://github.com/batonlabs/turn/releases): the glibc
+build for speed, or the static musl build for any distribution (see
+[RELEASING.md](RELEASING.md#what-a-release-contains)). Or build from
+source:
+
 ```sh
 # Local: relay sockets bind on the listen address.
 TURN_SECRET=change-me cargo run --release -p batonlabs-turn-server -- --listen 127.0.0.1:3478
