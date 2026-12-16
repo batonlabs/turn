@@ -28,7 +28,8 @@ use std::sync::Arc;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry, Token};
 use rustls::{ServerConfig, ServerConnection};
-use turn::stream::{FrameError, frame_len, stream_padding};
+use turn::Channels;
+use turn::stream::{FrameError, frame_len_in, stream_padding};
 use turn::{FiveTuple, Transport};
 
 use crate::server::Server;
@@ -226,8 +227,8 @@ impl Connection {
     }
 
     /// The next complete frame in the inbox, taken out of it.
-    fn next_frame(&mut self) -> Result<Option<(usize, usize)>, FrameError> {
-        let Some(len) = frame_len(&self.inbox[self.start..self.end])? else {
+    fn next_frame(&mut self, channels: Channels) -> Result<Option<(usize, usize)>, FrameError> {
+        let Some(len) = frame_len_in(&self.inbox[self.start..self.end], channels)? else {
             return Ok(None);
         };
         if self.end - self.start < len {
@@ -441,7 +442,7 @@ impl Tcp {
 
         let tuple = connection.tuple;
         loop {
-            let (from, to) = match connection.next_frame() {
+            let (from, to) = match connection.next_frame(server.channels()) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
                 // Not TURN, or out of step: nothing more can be read.
@@ -564,9 +565,9 @@ mod tests {
     };
     use turn::attribute::{
         CHANNEL_NUMBER, PROTOCOL_UDP, REQUESTED_TRANSPORT, XOR_PEER_ADDRESS, XOR_RELAYED_ADDRESS,
-        channel_number, requested_transport,
+        requested_transport,
     };
-    use turn::{ChannelNumber, Lifetimes, method};
+    use turn::{Lifetimes, method};
 
     use crate::server::Config;
 
@@ -581,6 +582,12 @@ mod tests {
 
     /// Like `start_worker`, with TLS too; returns the TLS address second.
     fn start_worker_with_tls() -> (SocketAddr, SocketAddr) {
+        start_worker_accepting(turn::Channels::default())
+    }
+
+    /// Like `start_worker_with_tls`, accepting the channel numbers of
+    /// `channels`.
+    fn start_worker_accepting(channels: turn::Channels) -> (SocketAddr, SocketAddr) {
         let udp = mio::net::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = udp.local_addr().unwrap();
         let tcp = mio::net::TcpListener::bind(addr).unwrap();
@@ -601,7 +608,7 @@ mod tests {
                 relay_buffer: 64 * 1024,
                 relay_ports: crate::relay::DEFAULT_PORTS,
                 limits: crate::server::Limits::default(),
-                channels: turn::Channels::default(),
+                channels,
             };
             let sockets = crate::worker::Sockets {
                 udp,
@@ -658,7 +665,9 @@ mod tests {
     fn read_frame(stream: &mut impl Read) -> Vec<u8> {
         let mut frame = vec![0u8; 4];
         stream.read_exact(&mut frame).unwrap();
-        let len = super::frame_len(&frame).unwrap().unwrap();
+        let len = super::frame_len_in(&frame, super::Channels::Rfc5766)
+            .unwrap()
+            .unwrap();
         frame.resize(len, 0);
         stream.read_exact(&mut frame[4..]).unwrap();
         frame
@@ -675,6 +684,15 @@ mod tests {
     /// Allocates over `stream` and binds channel 0x4000 to `peer`;
     /// returns the relayed address.
     fn allocate(stream: &mut (impl Read + Write), peer: SocketAddr) -> SocketAddr {
+        allocate_with_channel(stream, peer, 0x4000)
+    }
+
+    /// Like `allocate`, binding `channel` instead.
+    fn allocate_with_channel(
+        stream: &mut (impl Read + Write),
+        peer: SocketAddr,
+        channel: u16,
+    ) -> SocketAddr {
         let transport = |w: &mut MessageWriter<'_>| {
             w.add_attribute(REQUESTED_TRANSPORT, &requested_transport(PROTOCOL_UDP))
                 .unwrap();
@@ -713,9 +731,8 @@ mod tests {
         let relayed = decode_xor_address(relayed.value(), response.transaction_id()).unwrap();
 
         let bind = |w: &mut MessageWriter<'_>| {
-            let channel = ChannelNumber::new(0x4000).unwrap();
-            w.add_attribute(CHANNEL_NUMBER, &channel_number(channel))
-                .unwrap();
+            let [high, low] = channel.to_be_bytes();
+            w.add_attribute(CHANNEL_NUMBER, &[high, low, 0, 0]).unwrap();
             w.add_xor_address(XOR_PEER_ADDRESS, peer).unwrap();
         };
         stream
@@ -864,15 +881,19 @@ mod tests {
 
     /// Allocates over `stream`, then sends data each way through the relay.
     fn relays_both_ways(stream: &mut (impl Read + Write)) {
+        relays_both_ways_on(stream, 0x4000);
+    }
+
+    /// Like `relays_both_ways`, on `channel`.
+    fn relays_both_ways_on(stream: &mut (impl Read + Write), channel: u16) {
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let relayed = allocate(stream, peer.local_addr().unwrap());
+        let relayed = allocate_with_channel(stream, peer.local_addr().unwrap(), channel);
+        let [high, low] = channel.to_be_bytes();
 
         // Client to peer: 5 bytes of data, padded with 3 on the stream.
         stream
-            .write_all(&[
-                0x40, 0x00, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o', 0, 0, 0,
-            ])
+            .write_all(&[high, low, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o', 0, 0, 0])
             .unwrap();
         let mut buf = [0u8; 64];
         let (len, from) = peer.recv_from(&mut buf).unwrap();
@@ -883,8 +904,15 @@ mod tests {
         peer.send_to(b"hey", relayed).unwrap();
         assert_eq!(
             read_frame(stream),
-            [0x40, 0x00, 0x00, 0x03, b'h', b'e', b'y', 0]
+            [high, low, 0x00, 0x03, b'h', b'e', b'y', 0]
         );
+    }
+
+    #[test]
+    fn rfc5766_channels_work_over_tcp_and_tls_when_asked() {
+        let (tcp, tls) = start_worker_accepting(turn::Channels::Rfc5766);
+        relays_both_ways_on(&mut connect(tcp), 0x6000);
+        relays_both_ways_on(&mut connect_tls(tls), 0x7FFF);
     }
 
     #[test]

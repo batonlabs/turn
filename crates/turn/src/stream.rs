@@ -12,7 +12,7 @@
 //! ```
 //!
 //! The first byte tells them apart, as over UDP (RFC 7983): 0 to 3 is
-//! STUN, 64 to 79 is ChannelData. Anything else means the stream is not
+//! STUN, 64 to 79 is ChannelData (to 127 with [`Channels::Rfc5766`]). Anything else means the stream is not
 //! carrying TURN (a TLS handshake starts with 22, for example) or has
 //! lost its place, and should be closed.
 //!
@@ -20,6 +20,8 @@
 //! so every frame starts on a 4-byte boundary.
 
 use core::fmt;
+
+use crate::Channels;
 
 /// Bytes needed to read any frame's length: both headers start with a
 /// 2-byte type and a 2-byte length.
@@ -42,12 +44,22 @@ pub const MAX_FRAME_LEN: usize = STUN_HEADER_LEN + u16::MAX as usize;
 /// ChannelData, or a STUN length is not a multiple of 4. Either way the
 /// stream cannot be read further.
 pub fn frame_len(buf: &[u8]) -> Result<Option<usize>, FrameError> {
+    frame_len_in(buf, Channels::Rfc8656)
+}
+
+/// [`frame_len`], taking ChannelData to start with the first bytes of
+/// the channel numbers of `channels`.
+///
+/// # Errors
+///
+/// As [`frame_len`].
+pub fn frame_len_in(buf: &[u8], channels: Channels) -> Result<Option<usize>, FrameError> {
     // Even one byte is enough to reject garbage early.
     let Some(&first_byte) = buf.first() else {
         return Ok(None);
     };
     let is_stun = first_byte <= 3;
-    if !is_stun && !crate::is_channel_data(first_byte) {
+    if !is_stun && !channels.is_channel_data(first_byte) {
         return Err(FrameError::NotTurn { first_byte });
     }
     let Some(header) = buf.first_chunk::<LENGTH_FIELD_END>() else {

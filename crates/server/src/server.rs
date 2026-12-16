@@ -208,6 +208,12 @@ impl Server {
         }
     }
 
+    /// Which channel numbers are accepted.
+    #[must_use]
+    pub fn channels(&self) -> Channels {
+        self.channels
+    }
+
     /// Whether a packet from a client is ChannelData, by its first byte,
     /// rather than STUN.
     #[must_use]
