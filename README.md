@@ -4,7 +4,7 @@
 
 A TURN server written from scratch in Rust, built for performance.
 
-Work in progress. Nothing here is ready to use yet. See [VISION.md](VISION.md) for what we are building, why, and the roadmap.
+[v0.1.0](https://github.com/batonlabs/turn/releases) is out and ready to use: TURN over UDP, TCP and TLS, with limits, metrics and hooks for credentials and usage. See [VISION.md](VISION.md) for what we are building, why, and the roadmap.
 
 ## Performance
 

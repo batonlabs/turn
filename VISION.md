@@ -59,7 +59,7 @@ server where:
 | 3. TURN over UDP | Allocate, Refresh, permissions, Send/Data, ChannelBind/ChannelData; a real browser call through the relay | Done |
 | 4. TCP and TLS | TURN over TCP and TLS on port 443, for networks that block UDP | Done |
 | 5. Performance | Benchmark harness against other TURN servers; batched I/O, thread per core; later kernel offload | Done, apart from kernel offload |
-| 6. Production | Metrics, usage accounting, limits, configuration | Planned |
+| 6. Production | Metrics, usage accounting, limits, configuration | Done |
 | 7. High availability | Calls that survive a relay failure, by replicating allocation state to a standby | Exploring |
 
 ## Not in scope
