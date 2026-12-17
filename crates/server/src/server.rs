@@ -15,9 +15,10 @@ use stun::{
     MessageType, MessageWriter, Method, Nonces, Rejection, TRANSACTION_ID_LEN, decode_xor_address,
 };
 use turn::attribute::{
-    CHANNEL_NUMBER, DATA, LIFETIME, PROTOCOL_UDP, REQUESTED_TRANSPORT, TurnAttributeError,
-    XOR_PEER_ADDRESS, XOR_RELAYED_ADDRESS, decode_channel_number_in, decode_lifetime,
-    decode_requested_transport, lifetime,
+    CHANNEL_NUMBER, DATA, FAMILY_IPV4, FAMILY_IPV6, LIFETIME, PROTOCOL_UDP,
+    REQUESTED_ADDRESS_FAMILY, REQUESTED_TRANSPORT, TurnAttributeError, XOR_PEER_ADDRESS,
+    XOR_RELAYED_ADDRESS, decode_channel_number_in, decode_lifetime,
+    decode_requested_address_family, decode_requested_transport, lifetime,
 };
 use turn::{
     AllocationError, Allocations, CHANNEL_DATA_HEADER_LEN, ChannelData, Channels, FiveTuple,
@@ -41,9 +42,9 @@ const USAGE_EVERY: u64 = 60;
 /// Comprehension-required attributes this server understands. A request
 /// with any other type below `0x8000` is rejected with 420.
 ///
-/// EVEN-PORT, RESERVATION-TOKEN, REQUESTED-ADDRESS-FAMILY and
-/// DONT-FRAGMENT are left out on purpose: they are not supported yet,
-/// and RFC 8656 says to treat an unsupported DONT-FRAGMENT as unknown.
+/// EVEN-PORT, RESERVATION-TOKEN and DONT-FRAGMENT are left out on
+/// purpose: they are not supported yet, and RFC 8656 says to treat an
+/// unsupported DONT-FRAGMENT as unknown.
 const KNOWN_ATTRIBUTES: &[AttributeType] = &[
     AttributeType::USERNAME,
     AttributeType::MESSAGE_INTEGRITY,
@@ -58,6 +59,7 @@ const KNOWN_ATTRIBUTES: &[AttributeType] = &[
     DATA,
     XOR_RELAYED_ADDRESS,
     REQUESTED_TRANSPORT,
+    REQUESTED_ADDRESS_FAMILY,
 ];
 
 /// An allocation the hooks accepted, and when its usage is next due.
@@ -583,19 +585,8 @@ impl Server {
             return respond.fail(out, error_code::ALLOCATION_MISMATCH, "Allocation Mismatch");
         }
 
-        let Some(transport) = request.attribute(REQUESTED_TRANSPORT) else {
-            return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
-        };
-        match decode_requested_transport(transport.value()) {
-            Ok(PROTOCOL_UDP) => {}
-            Ok(_) => {
-                return respond.fail(
-                    out,
-                    error_code::UNSUPPORTED_TRANSPORT_PROTOCOL,
-                    "Unsupported Transport Protocol",
-                );
-            }
-            Err(_) => return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request"),
+        if let Err((code, reason)) = check_relay_request(request, self.relay_ip) {
+            return respond.fail(out, code, reason);
         }
         let (Ok(requested), Ok(username)) = (
             requested_lifetime(request),
@@ -730,6 +721,13 @@ impl Server {
         let Ok(requested) = requested_lifetime(request) else {
             return respond.fail(out, ErrorCode::BAD_REQUEST, "Bad Request");
         };
+        let mismatch = (
+            error_code::PEER_ADDRESS_FAMILY_MISMATCH,
+            "Peer Address Family Mismatch",
+        );
+        if let Err((code, reason)) = check_family(request, self.relay_ip, mismatch) {
+            return respond.fail(out, code, reason);
+        }
         let seconds = match self.allocations.refresh(&tuple, requested, now) {
             Ok(Refreshed::Extended(seconds)) => self
                 .refreshed(&tuple, credentials_expire, now)
@@ -979,6 +977,56 @@ fn peer_allowed(ip: IpAddr, relay_ip: IpAddr) -> bool {
                     || ip.is_unicast_link_local())
             }
         },
+    }
+}
+
+/// Checks the relay an Allocate asks for: UDP, the only transport
+/// RFC 8656 defines, in the family of `relay_ip`, where every relay
+/// socket is.
+fn check_relay_request(
+    request: &Message<'_>,
+    relay_ip: IpAddr,
+) -> Result<(), (ErrorCode, &'static str)> {
+    const BAD_REQUEST: (ErrorCode, &str) = (ErrorCode::BAD_REQUEST, "Bad Request");
+    let transport = request.attribute(REQUESTED_TRANSPORT).ok_or(BAD_REQUEST)?;
+    match decode_requested_transport(transport.value()) {
+        Ok(PROTOCOL_UDP) => {}
+        Ok(_) => {
+            return Err((
+                error_code::UNSUPPORTED_TRANSPORT_PROTOCOL,
+                "Unsupported Transport Protocol",
+            ));
+        }
+        Err(_) => return Err(BAD_REQUEST),
+    }
+    let unsupported = (
+        error_code::ADDRESS_FAMILY_NOT_SUPPORTED,
+        "Address Family not Supported",
+    );
+    check_family(request, relay_ip, unsupported)
+}
+
+/// Checks `request`'s REQUESTED-ADDRESS-FAMILY, if it has one, against
+/// `ip`'s family. Fails with `mismatch` if it names another family, and
+/// 400 if it is malformed.
+fn check_family(
+    request: &Message<'_>,
+    ip: IpAddr,
+    mismatch: (ErrorCode, &'static str),
+) -> Result<(), (ErrorCode, &'static str)> {
+    let Some(attr) = request.attribute(REQUESTED_ADDRESS_FAMILY) else {
+        return Ok(());
+    };
+    let family = decode_requested_address_family(attr.value())
+        .map_err(|_| (ErrorCode::BAD_REQUEST, "Bad Request"))?;
+    let ours = match ip {
+        IpAddr::V4(_) => FAMILY_IPV4,
+        IpAddr::V6(_) => FAMILY_IPV6,
+    };
+    if family == ours {
+        Ok(())
+    } else {
+        Err(mismatch)
     }
 }
 
@@ -1512,6 +1560,81 @@ mod tests {
             .allocation(&tuple())
             .unwrap()
             .is_permitted(IpAddr::from(ip), NOW)
+    }
+
+    /// An Allocate from alice with a REQUESTED-ADDRESS-FAMILY value.
+    fn allocate_family(nonce: &[u8], family: &[u8]) -> Vec<u8> {
+        authed(method::ALLOCATE, &client(), nonce, |w| {
+            w.add_attribute(
+                REQUESTED_TRANSPORT,
+                &turn::attribute::requested_transport(PROTOCOL_UDP),
+            )
+            .unwrap();
+            w.add_attribute(turn::attribute::REQUESTED_ADDRESS_FAMILY, family)
+                .unwrap();
+        })
+    }
+
+    #[test]
+    fn allocate_accepts_the_relays_address_family() {
+        // coturn's turnutils_uclient asks for IPv4 explicitly.
+        let (_poll, mut server) = server();
+        let nonce = challenge(&mut server);
+        let ipv4 = turn::attribute::requested_address_family(turn::attribute::FAMILY_IPV4);
+        assert_eq!(
+            code(&mut server, &client(), &allocate_family(&nonce, &ipv4)),
+            0
+        );
+        assert_eq!(server.allocation_count(), 1);
+    }
+
+    #[test]
+    fn allocate_refuses_another_address_family_with_440() {
+        let (_poll, mut server) = server();
+        let nonce = challenge(&mut server);
+        let ipv6 = turn::attribute::requested_address_family(turn::attribute::FAMILY_IPV6);
+        assert_eq!(
+            code(&mut server, &client(), &allocate_family(&nonce, &ipv6)),
+            440
+        );
+        // A family that is neither IPv4 nor IPv6 is not supported either.
+        assert_eq!(
+            code(
+                &mut server,
+                &client(),
+                &allocate_family(&nonce, &[3, 0, 0, 0])
+            ),
+            440
+        );
+        assert_eq!(
+            code(&mut server, &client(), &allocate_family(&nonce, &[1, 0])),
+            400
+        );
+        assert_eq!(server.allocation_count(), 0);
+        assert_eq!(server.relay_count(), 0);
+    }
+
+    #[test]
+    fn refresh_with_another_address_family_gets_443() {
+        let (_poll, mut server, nonce) = with_allocation();
+        let alice = client();
+        let refresh = |family: u8| {
+            authed(method::REFRESH, &alice, &nonce, |w| {
+                w.add_attribute(
+                    turn::attribute::REQUESTED_ADDRESS_FAMILY,
+                    &turn::attribute::requested_address_family(family),
+                )
+                .unwrap();
+            })
+        };
+        assert_eq!(
+            code(&mut server, &alice, &refresh(turn::attribute::FAMILY_IPV6)),
+            443
+        );
+        assert_eq!(
+            code(&mut server, &alice, &refresh(turn::attribute::FAMILY_IPV4)),
+            0
+        );
     }
 
     #[test]

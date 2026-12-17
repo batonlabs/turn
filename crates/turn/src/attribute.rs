@@ -126,6 +126,31 @@ pub const fn requested_transport(protocol: u8) -> [u8; 4] {
     [protocol, 0, 0, 0]
 }
 
+/// REQUESTED-ADDRESS-FAMILY value for IPv4 (RFC 8656, section 18.8).
+pub const FAMILY_IPV4: u8 = 0x01;
+
+/// REQUESTED-ADDRESS-FAMILY value for IPv6.
+pub const FAMILY_IPV6: u8 = 0x02;
+
+/// Reads a REQUESTED-ADDRESS-FAMILY value: the family in the first byte
+/// ([`FAMILY_IPV4`] or [`FAMILY_IPV6`], though any byte is returned). The
+/// other 3 bytes are reserved and ignored.
+///
+/// # Errors
+///
+/// Returns [`TurnAttributeError::WrongLength`] if the value is not 4 bytes.
+pub fn decode_requested_address_family(value: &[u8]) -> Result<u8, TurnAttributeError> {
+    let [family, ..] = fixed::<4>(REQUESTED_ADDRESS_FAMILY, value)?;
+    Ok(*family)
+}
+
+/// The 4-byte REQUESTED-ADDRESS-FAMILY value for `family`, reserved bytes
+/// zero.
+#[must_use]
+pub const fn requested_address_family(family: u8) -> [u8; 4] {
+    [family, 0, 0, 0]
+}
+
 /// Checks that `value` is exactly `N` bytes.
 fn fixed<const N: usize>(
     attr_type: AttributeType,
@@ -189,6 +214,17 @@ mod tests {
         assert_eq!(decode_requested_transport(&[17, 0, 0, 0]), Ok(17));
         // Reserved bytes must be ignored on reception.
         assert_eq!(decode_requested_transport(&[17, 0xFF, 0xFF, 0xFF]), Ok(17));
+    }
+
+    #[test]
+    fn requested_address_family_round_trips_and_ignores_reserved_bytes() {
+        assert_eq!(requested_address_family(FAMILY_IPV4), [1, 0, 0, 0]);
+        assert_eq!(requested_address_family(FAMILY_IPV6), [2, 0, 0, 0]);
+        assert_eq!(
+            decode_requested_address_family(&[2, 0xFF, 0xFF, 0xFF]),
+            Ok(FAMILY_IPV6)
+        );
+        assert!(decode_requested_address_family(&[1, 0]).is_err());
     }
 
     #[test]
