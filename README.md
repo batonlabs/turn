@@ -1,6 +1,7 @@
 # turn
 
 [![CI](https://github.com/batonlabs/turn/actions/workflows/ci.yml/badge.svg)](https://github.com/batonlabs/turn/actions/workflows/ci.yml)
+[![Interop](https://github.com/batonlabs/turn/actions/workflows/interop.yml/badge.svg)](https://github.com/batonlabs/turn/actions/workflows/interop.yml)
 
 A TURN server written from scratch in Rust, built for performance.
 
@@ -23,6 +24,13 @@ turn-rs only relays between its own clients. With more cores Baton
 scales roughly linearly: four workers relay 1.2M pps across 1000
 allocations, the most the load generator can send. Method, more results
 and caveats: [`crates/bench`](crates/bench).
+
+## Interop
+
+Every push is checked against other implementations' clients: coturn's
+`turnutils_uclient`, Pion's TURN client, and Chrome through relay-only
+ICE, over UDP and TCP. What each check does and its known gaps:
+[`interop`](interop).
 
 ## Layout
 

@@ -1,0 +1,71 @@
+# Runs the server against other implementations' clients (see
+# interop/README.md): coturn's turnutils_uclient, Pion's TURN client, and
+# Chrome's WebRTC stack through relay-only ICE. Each check fails unless
+# its traffic made it through the server and back.
+name: Interop
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TURN_SECRET: interop
+
+jobs:
+  interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.94
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p batonlabs-turn-server --bin turn-server
+
+      - name: Start the server
+        run: |
+          target/release/turn-server --listen 127.0.0.1:3478 --metrics 127.0.0.1:9641 > turn.log 2>&1 &
+          for _ in $(seq 50); do curl -sf 127.0.0.1:9641/ > /dev/null && exit 0; sleep 0.2; done
+          cat turn.log; exit 1
+
+      - name: coturn's turnutils_uclient
+        run: >
+          docker run --rm --network host -e TURN_SECRET
+          -v "$PWD/interop:/interop:ro" --entrypoint sh
+          coturn/coturn:4.19.2 /interop/coturn.sh 127.0.0.1
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: interop/pion/go.mod
+          cache-dependency-path: interop/pion/go.sum
+      - name: Pion's TURN client
+        working-directory: interop/pion
+        run: |
+          go run . -secret "$TURN_SECRET"
+          go run . -secret "$TURN_SECRET" -tcp
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: interop/browser/package-lock.json
+      - name: Chrome, relay-only ICE
+        working-directory: interop/browser
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          node check.mjs "turn:127.0.0.1:3478?transport=udp"
+          node check.mjs "turn:127.0.0.1:3478?transport=tcp"
+
+      - name: Server log and metrics
+        if: always()
+        run: |
+          cat turn.log
+          curl -s 127.0.0.1:9641/metrics | grep -v '^#' | grep -v ' 0$' || true
