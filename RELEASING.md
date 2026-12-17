@@ -51,6 +51,12 @@ has a build provenance attestation:
 gh attestation verify turn-server-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz --repo batonlabs/turn
 ```
 
+The same tag also publishes the image `batonlabs/turn` (Docker Hub) and
+`ghcr.io/batonlabs/turn`, for `linux/amd64` and `linux/arm64`, tagged
+`X.Y.Z`, `X.Y` and `latest`. It holds only the musl binary from the
+archives above (see [`docker/Dockerfile`](docker/Dockerfile)), with
+provenance and an SBOM attached.
+
 ## One-time setup
 
 crates.io publishes from the workflow through trusted publishing, with
@@ -65,3 +71,9 @@ first release:
 3. In this repository's settings, create the environment `release`.
    Requiring a reviewer there makes every crates.io publish wait for
    approval.
+4. For the image: on Docker Hub, create the repository `batonlabs/turn`
+   and an access token with Read & Write on it, then store the token in
+   the `release` environment:
+   `gh secret set DOCKERHUB_TOKEN --env release -R batonlabs/turn`.
+   ghcr.io needs nothing: the workflow's own token can push there. After
+   the first push, make the ghcr.io package public in its settings.

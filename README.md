@@ -87,6 +87,43 @@ one's final usage.
 
 For production hosts (kernel limits, file descriptors, checking for drops), see [DEPLOYMENT.md](DEPLOYMENT.md).
 
+## Docker
+
+Each release is also an image, `batonlabs/turn` on Docker Hub and
+`ghcr.io/batonlabs/turn`, for x86_64 and aarch64: the static binary and
+nothing else, running as `nobody`. That is the musl build, about 20%
+slower per core flat out than the glibc one in the release archives. Tags: the version (`0.2.0`), the
+minor version (`0.2`) and `latest`.
+
+Every allocation opens its own UDP port, so use host networking rather
+than publishing ports:
+
+```sh
+docker run -d --network host -e TURN_SECRET=change-me batonlabs/turn --relay-ip 203.0.113.10
+```
+
+Or with Compose, reading a config file:
+
+```yaml
+services:
+  turn:
+    image: batonlabs/turn:latest
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      TURN_SECRET: change-me
+    volumes:
+      - ./turn-server.toml:/etc/turn-server.toml:ro
+    command: ["--config", "/etc/turn-server.toml"]
+```
+
+The server runs as `nobody`, which cannot bind ports below 1024 on the
+host's network. TLS on a high port such as 5349 works as is, with the
+certificate and key mounted into the container and readable by
+`nobody`. TLS on 443 needs root: add `--user 0` (Compose: `user: "0"`).
+That gives up the protection of running unprivileged, for a server
+that reads untrusted packets from the internet.
+
 ## Embedding
 
 The server is also a library, for a program with its own credentials,
