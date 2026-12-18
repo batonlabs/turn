@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "batonlabs-stun"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hmac",
  "md-5",
@@ -41,14 +41,14 @@ dependencies = [
 
 [[package]]
 name = "batonlabs-turn"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "batonlabs-stun",
 ]
 
 [[package]]
 name = "batonlabs-turn-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "batonlabs-stun",
  "batonlabs-turn",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "batonlabs-turn-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "batonlabs-stun",
  "batonlabs-turn",
